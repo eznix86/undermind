@@ -1,4 +1,4 @@
-<p align="center"><img src="art/banner.png" alt="Undermind: an octopus under the surface holds up the web, worker and cleanup processes"></p>
+<p align="center"><img src="art/banner.png" alt="Undermind: an isometric kraken in a block of water lifts the web, worker and cleanup processes above the surface"></p>
 
 # Undermind
 
