@@ -1,0 +1,480 @@
+namespace undermind
+
+priv const WEB: u64 = 0
+priv const WORKER: u64 = 1
+priv const CLEANUP: u64 = 2
+
+priv fn web() -> Unit { Unit { name: "web", instance: .Some(1), role: .Required, command: "./web" } }
+priv fn worker() -> Unit { Unit { name: "worker", instance: .Some(1), role: .CanDie, command: "./worker" } }
+priv fn cleanup() -> Unit { Unit { name: "cleanup", role: .Job, command: "./cleanup" } }
+priv fn migrate() -> Unit { Unit { name: "migrate", role: .Before, command: "./migrate" } }
+
+priv fn settings() -> Settings { Settings { grace_ms: 8000, job_timeout_ms: .None, cron_active: false } }
+
+priv fn pid(unit: u64) -> i32 { 100 + unit.to_i32() }
+
+/// Acknowledges every spawn the actions ask for, as the loop does.
+priv fn ack(mut s: Supervisor, move actions: Vec<Action>, now_ms: u64) -> Vec<Action> {
+    let all = actions
+    loop (i: u64 = 0) {
+        if i >= all.len() { break }
+        if all[i] is .Spawn { unit } {
+            let more = step(mut s, .Spawned { unit, pid: pid(unit) }, now_ms)
+            std.Vec.append_move(mut all, move more)
+        }
+        continue(i + 1)
+    }
+    all
+}
+
+priv fn play(mut s: Supervisor, move event: Event, now_ms: u64) -> Vec<Action> {
+    let actions = step(mut s, move event, now_ms)
+    ack(mut s, move actions, now_ms)
+}
+
+priv fn leader_exit(mut s: Supervisor, unit: u64, how: Exit, now_ms: u64) -> Vec<Action> {
+    play(mut s, .Exited { pid: pid(unit), exit: how }, now_ms)
+}
+
+priv fn emptied(mut s: Supervisor, unit: u64, now_ms: u64) -> Vec<Action> {
+    play(mut s, .GroupEmptied { pid: pid(unit) }, now_ms)
+}
+
+priv fn exit(mut s: Supervisor, unit: u64, how: Exit, now_ms: u64) -> Vec<Action> {
+    let actions = leader_exit(mut s, unit, how, now_ms)
+    let rest = emptied(mut s, unit, now_ms)
+    std.Vec.append_move(mut actions, move rest)
+    actions
+}
+
+priv fn exit_code(mut s: Supervisor, unit: u64, code: u8, now_ms: u64) -> Vec<Action> {
+    exit(mut s, unit, .Code { code }, now_ms)
+}
+
+priv fn signal(mut s: Supervisor, name: std.sys.Signal, now_ms: u64) -> Vec<Action> {
+    play(mut s, .Signalled { signal: name }, now_ms)
+}
+
+priv fn booted(move units: Vec<Unit>, settings: Settings) -> Supervisor {
+    let s = Supervisor.new(move units, settings)
+    let _ = play(mut s, .Boot, 0)
+    s
+}
+
+priv fn trio() -> Supervisor { booted([web(), worker(), cleanup()], settings()) }
+
+priv fn spawns(actions: Vec<Action>) -> Vec<u64> {
+    let units: Vec<u64> = []
+    for a in actions { if a is .Spawn { unit } { units.push(unit) } }
+    units
+}
+
+priv fn signals(actions: Vec<Action>) -> Vec<(i32, i32)> {
+    let sent: Vec<(i32, i32)> = []
+    for a in actions { if a is .SignalGroup { pid, signal } { sent.push((pid, signal)) } }
+    sent
+}
+
+priv fn finish_code(actions: Vec<Action>) -> Option<u8> {
+    for a in actions { if a is .Finish { code } { return .Some(code) } }
+    .None
+}
+
+priv fn replies(actions: Vec<Action>) -> Vec<(u64, Option<str>)> {
+    let sent: Vec<(u64, Option<str>)> = []
+    for a in actions { if a is .Reply { ticket, error } { sent.push((ticket, error.clone())) } }
+    sent
+}
+
+priv fn logged(actions: Vec<Action>, part: str) -> bool {
+    for a in actions { if a is .Log { message } && message.contains(part) { return true } }
+    false
+}
+
+priv fn reply_refuses(actions: Vec<Action>, part: str) -> bool {
+    for a in actions { if a is .Reply { error: .Some(why), .. } && why.contains(part) { return true } }
+    false
+}
+
+priv fn ran_ok(actions: Vec<Action>, ticket: u64) -> bool {
+    let sent = replies(actions)
+    sent.len() == 1 && sent[0].0 == ticket && sent[0].1 is .None
+}
+
+test "boot starts the required and can-die processes in order and no job" {
+    let s = Supervisor.new([web(), cleanup(), worker()], settings())
+    assert spawns(step(mut s, .Boot, 0)) == [0, 2]
+}
+
+test "the before process runs alone and the rest start once it succeeds" {
+    let s = Supervisor.new([web(), worker(), cleanup(), migrate()], settings())
+    assert spawns(play(mut s, .Boot, 0)) == [3]
+    assert spawns(exit_code(mut s, 3, 0, 5)) == [WEB, WORKER]
+}
+
+test "a before process that fails ends the run with its code or 128 plus its signal" {
+    let failed = booted([web(), migrate()], settings())
+    assert finish_code(exit_code(mut failed, 1, 7, 5)) == .Some(7u8)
+    let killed = booted([web(), migrate()], settings())
+    assert finish_code(exit(mut killed, 1, .Signal { number: 11 }, 5)) == .Some(139u8)
+}
+
+test "a job that comes due while the before process runs is skipped and logged" {
+    let s = booted([web(), cleanup(), migrate()], settings())
+    let actions = play(mut s, .JobDue { unit: 1 }, 1)
+    assert spawns(actions).is_empty() && logged(actions, "cleanup skipped")
+}
+
+test "a stop request during the before process exits 0 without starting the rest" {
+    let s = booted([web(), migrate()], settings())
+    assert signals(signal(mut s, .Term, 1)) == [(pid(1), 15)]
+    let done = exit_code(mut s, 1, 0, 2)
+    assert spawns(done).is_empty() && finish_code(done) == .Some(0u8)
+}
+
+test "no job starts once the shutdown has begun" {
+    let s = trio()
+    let _ = signal(mut s, .Term, 0)
+    let actions = play(mut s, .JobDue { unit: CLEANUP }, 1)
+    assert spawns(actions).is_empty() && logged(actions, "cleanup skipped: shutting down")
+}
+
+test "a required process that exits shuts everything down with its code" {
+    let s = trio()
+    let actions = exit_code(mut s, WEB, 3, 20000)
+    assert logged(actions, "web.1 exited with code 3, shutting down")
+    assert signals(actions) == [(pid(WORKER), 15)]
+    assert finish_code(actions) == .None
+    assert finish_code(exit_code(mut s, WORKER, 0, 20001)) == .Some(3u8)
+}
+
+test "a required process killed by a signal gives 128 plus the signal" {
+    let s = booted([web()], settings())
+    assert finish_code(exit(mut s, WEB, .Signal { number: 9 }, 1)) == .Some(137u8)
+}
+
+test "an unexpected clean exit of a required process gives 1" {
+    let s = booted([web()], settings())
+    assert finish_code(exit_code(mut s, WEB, 0, 60000)) == .Some(1u8)
+}
+
+test "a clean exit within ten seconds suggests the flags for short-lived entries" {
+    let early = trio()
+    assert logged(exit_code(mut early, WEB, 0, 10000), "--cron, --before or --can-die")
+    let late = trio()
+    assert !logged(exit_code(mut late, WEB, 0, 10001), "--can-die")
+    let failed = trio()
+    assert !logged(exit_code(mut failed, WEB, 2, 1), "--can-die")
+}
+
+test "a can-die exit is logged and the required process keeps running" {
+    let s = trio()
+    let actions = exit_code(mut s, WORKER, 4, 1)
+    assert logged(actions, "worker.1 exited with code 4")
+    assert signals(actions).is_empty() && finish_code(actions) == .None
+    assert s.healthy()
+}
+
+test "with no required process the run ends once every can-die process has exited" {
+    let s = booted([worker(), cleanup()], settings())
+    assert finish_code(exit_code(mut s, 0, 5, 1)) == .Some(0u8)
+}
+
+test "a scheduled job keeps the run going after every can-die process has exited" {
+    let s = booted([worker(), cleanup()], Settings { cron_active: true, ..settings() })
+    assert finish_code(exit_code(mut s, 0, 0, 1)) == .None
+}
+
+test "with only jobs and no active schedule the run ends at boot" {
+    let s = Supervisor.new([cleanup()], settings())
+    assert finish_code(step(mut s, .Boot, 0)) == .Some(0u8)
+}
+
+test "a job run by hand delays the end until it exits" {
+    let s = booted([worker(), cleanup()], settings())
+    let _ = play(mut s, .RunAsked { ticket: 1, unit: 1 }, 1)
+    assert finish_code(exit_code(mut s, 0, 0, 2)) == .None
+    assert finish_code(exit_code(mut s, 1, 0, 3)) == .Some(0u8)
+}
+
+test "a stop request asks every group to stop and exits 0 when all comply" {
+    let s = trio()
+    assert signals(signal(mut s, .Term, 100)) == [(pid(WEB), 15), (pid(WORKER), 15)]
+    assert s.next_deadline_ms() == .Some(8100u64)
+    assert finish_code(exit(mut s, WEB, .Signal { number: 15 }, 101)) == .None
+    assert finish_code(exit(mut s, WORKER, .Signal { number: 15 }, 102)) == .Some(0u8)
+}
+
+test "a group still alive at the deadline is killed once and the run exits 137" {
+    let s = trio()
+    let _ = signal(mut s, .Int, 0)
+    let _ = exit_code(mut s, WORKER, 0, 1)
+    assert signals(play(mut s, .Tick, 7999)).is_empty()
+    assert signals(play(mut s, .Tick, 8000)) == [(pid(WEB), 9)]
+    assert signals(play(mut s, .Tick, 9000)).is_empty()
+    assert s.next_deadline_ms() == .None
+    assert finish_code(exit(mut s, WEB, .Signal { number: 9 }, 9001)) == .Some(137u8)
+}
+
+test "a second stop signal kills at once" {
+    let s = trio()
+    let _ = signal(mut s, .Quit, 0)
+    assert signals(signal(mut s, .Term, 1)) == [(pid(WEB), 9), (pid(WORKER), 9)]
+    assert signals(signal(mut s, .Term, 2)).is_empty()
+}
+
+test "the first stop signal during a failure shutdown does not kill" {
+    let s = trio()
+    let _ = exit_code(mut s, WEB, 3, 0)
+    assert signals(signal(mut s, .Term, 1)).is_empty()
+    assert signals(signal(mut s, .Term, 2)) == [(pid(WORKER), 9)]
+}
+
+test "the code of a failed process wins even when something had to be killed" {
+    let s = trio()
+    let _ = exit_code(mut s, WEB, 3, 0)
+    let _ = play(mut s, .Tick, 8000)
+    assert finish_code(exit(mut s, WORKER, .Signal { number: 9 }, 8001)) == .Some(3u8)
+}
+
+test "a process that fails to spawn shuts the rest down and exits 1" {
+    let s = Supervisor.new([web(), worker()], settings())
+    let _ = step(mut s, .Boot, 0)
+    let _ = step(mut s, .Spawned { unit: WEB, pid: pid(WEB) }, 0)
+    let actions = step(mut s, .SpawnFailed { unit: WORKER, reason: "no such file" }, 0)
+    assert logged(actions, "worker.1 failed to start: no such file")
+    assert signals(actions) == [(pid(WEB), 15)]
+    assert finish_code(exit_code(mut s, WEB, 3, 1)) == .Some(1u8)
+}
+
+test "a process queued behind one that fails to spawn is not started" {
+    let s = Supervisor.new([web(), worker()], settings())
+    let _ = step(mut s, .Boot, 0)
+    assert finish_code(step(mut s, .SpawnFailed { unit: WEB, reason: "denied" }, 0)) == .Some(1u8)
+    assert !s.is_spawning(WORKER)
+}
+
+priv fn leader_left(mut s: Supervisor, unit: u64, now_ms: u64) -> Vec<Action> {
+    leader_exit(mut s, unit, .Signal { number: 15 }, now_ms)
+}
+
+test "a unit asked to stop stays stopping until its group is empty" {
+    let s = booted([web()], settings())
+    let _ = signal(mut s, .Term, 0)
+    assert leader_left(mut s, WEB, 1).is_empty()
+    assert s.state(WEB) == .Stopping { pid: pid(WEB) }
+    assert s.lingering_groups() == [pid(WEB)]
+    assert finish_code(emptied(mut s, WEB, 2000)) == .Some(0u8)
+}
+
+test "a group that outlives its leader past the grace period is killed and counts for 137" {
+    let s = booted([web()], settings())
+    let _ = signal(mut s, .Term, 0)
+    let _ = leader_left(mut s, WEB, 1)
+    assert signals(play(mut s, .Tick, 7999)).is_empty()
+    let killed = play(mut s, .Tick, 8000)
+    assert signals(killed) == [(pid(WEB), 9)] && finish_code(killed) == .Some(137u8)
+}
+
+test "a second stop signal kills a group that outlived its leader" {
+    let s = booted([web()], settings())
+    let _ = signal(mut s, .Term, 0)
+    let _ = leader_left(mut s, WEB, 1)
+    let killed = signal(mut s, .Term, 2)
+    assert signals(killed) == [(pid(WEB), 9)] && finish_code(killed) == .Some(137u8)
+}
+
+test "a restart starts the new process only once the old group is gone" {
+    let s = trio()
+    let _ = play(mut s, .RestartAsked { ticket: 9, units: [WEB] }, 0)
+    assert spawns(leader_left(mut s, WEB, 1)).is_empty()
+    let again = play(mut s, .RestartAsked { ticket: 10, units: [WEB] }, 2)
+    assert reply_refuses(again, "already restarting") && spawns(again).is_empty()
+    let done = emptied(mut s, WEB, 3)
+    assert spawns(done) == [WEB] && ran_ok(done, 9)
+}
+
+test "a shutdown that begins while a group lingers asks it again and waits for it" {
+    let s = trio()
+    let _ = play(mut s, .RestartAsked { ticket: 9, units: [WEB] }, 0)
+    let _ = leader_left(mut s, WEB, 1)
+    assert signals(signal(mut s, .Term, 2)) == [(pid(WEB), 15), (pid(WORKER), 15)]
+    assert finish_code(exit_code(mut s, WORKER, 0, 3)) == .None
+    let _ = emptied(mut s, WORKER, 3)
+    assert finish_code(emptied(mut s, WEB, 4)) == .Some(0u8)
+}
+
+test "reload signals go to every live group with the host's number" {
+    let s = trio()
+    for name in [std.sys.Signal.Hup, std.sys.Signal.Usr1, std.sys.Signal.Usr2] {
+        let number = name.number()
+        assert signals(signal(mut s, name, 1)) == [(pid(WEB), number), (pid(WORKER), number)]
+    }
+}
+
+test "reload signals reach every group during shutdown too" {
+    let s = trio()
+    let _ = signal(mut s, .Term, 0)
+    let _ = leader_left(mut s, WEB, 1)
+    assert signals(signal(mut s, .Hup, 2)) == [(pid(WEB), 1), (pid(WORKER), 1)]
+}
+
+test "a restart stops the process, starts it after its exit and then replies" {
+    let s = trio()
+    let asked = play(mut s, .RestartAsked { ticket: 9, units: [WEB] }, 0)
+    assert signals(asked) == [(pid(WEB), 15)] && replies(asked).is_empty()
+    assert !s.healthy()
+    let done = exit(mut s, WEB, .Signal { number: 15 }, 1)
+    assert spawns(done) == [WEB] && ran_ok(done, 9)
+    assert s.healthy()
+}
+
+test "a restart of several units replies once, after the last one has started" {
+    let s = trio()
+    let _ = play(mut s, .RestartAsked { ticket: 9, units: [WEB, WORKER, WEB] }, 0)
+    assert replies(exit_code(mut s, WORKER, 0, 1)).is_empty()
+    assert ran_ok(exit_code(mut s, WEB, 0, 2), 9)
+}
+
+test "a restart of an exited process starts it at once" {
+    let s = trio()
+    let _ = exit_code(mut s, WORKER, 0, 1)
+    let actions = play(mut s, .RestartAsked { ticket: 2, units: [WORKER] }, 2)
+    assert spawns(actions) == [WORKER] && ran_ok(actions, 2)
+}
+
+test "a restart that needs a kill does not turn a later stop into 137" {
+    let s = trio()
+    let _ = play(mut s, .RestartAsked { ticket: 1, units: [WEB] }, 0)
+    assert signals(play(mut s, .Tick, 8000)) == [(pid(WEB), 9)]
+    let _ = exit(mut s, WEB, .Signal { number: 9 }, 8001)
+    let _ = signal(mut s, .Term, 9000)
+    let _ = exit_code(mut s, WEB, 0, 9001)
+    assert finish_code(exit_code(mut s, WORKER, 0, 9002)) == .Some(0u8)
+}
+
+test "a restart is refused for units that cannot be restarted now" {
+    let preparing = booted([web(), migrate()], settings())
+    assert reply_refuses(play(mut preparing, .RestartAsked { ticket: 1, units: [WEB] }, 0), "--before")
+    let s = booted([web(), worker(), cleanup(), migrate()], settings())
+    let _ = exit_code(mut s, 3, 0, 1)
+    assert reply_refuses(play(mut s, .RestartAsked { ticket: 2, units: [3] }, 2), "migrate is the --before process")
+    assert reply_refuses(play(mut s, .RestartAsked { ticket: 3, units: [CLEANUP] }, 2), "undermind run cleanup")
+    assert reply_refuses(play(mut s, .RestartAsked { ticket: 4, units: [99] }, 2), "99")
+    let _ = play(mut s, .RestartAsked { ticket: 5, units: [WORKER] }, 3)
+    let again = play(mut s, .RestartAsked { ticket: 6, units: [WEB, WORKER] }, 3)
+    assert reply_refuses(again, "worker.1 is already restarting") && signals(again).is_empty()
+    let _ = signal(mut s, .Term, 4)
+    assert reply_refuses(play(mut s, .RestartAsked { ticket: 7, units: [WEB] }, 5), "shutdown")
+}
+
+test "a shutdown answers a pending restart with an error and does not start it again" {
+    let s = trio()
+    let _ = play(mut s, .RestartAsked { ticket: 4, units: [WORKER] }, 0)
+    assert reply_refuses(signal(mut s, .Term, 1), "shutdown")
+    let done = exit_code(mut s, WORKER, 0, 2)
+    assert spawns(done).is_empty() && replies(done).is_empty()
+}
+
+test "a restart that cannot spawn replies with the reason and shuts down with 1" {
+    let s = trio()
+    let _ = step(mut s, .RestartAsked { ticket: 4, units: [WORKER] }, 0)
+    let _ = step(mut s, .Exited { pid: pid(WORKER), exit: .Code { code: 0 } }, 1)
+    assert spawns(step(mut s, .GroupEmptied { pid: pid(WORKER) }, 1)) == [WORKER]
+    let failed = step(mut s, .SpawnFailed { unit: WORKER, reason: "out of memory" }, 1)
+    assert reply_refuses(failed, "out of memory") && replies(failed).len() == 1
+    assert finish_code(exit_code(mut s, WEB, 0, 2)) == .Some(1u8)
+}
+
+test "a job that comes due while it still runs is skipped and logged" {
+    let s = trio()
+    assert spawns(play(mut s, .JobDue { unit: CLEANUP }, 0)) == [CLEANUP]
+    let again = play(mut s, .JobDue { unit: CLEANUP }, 1)
+    assert spawns(again).is_empty() && logged(again, "cleanup skipped: it is still running")
+}
+
+test "a job run replies once started and is refused while it runs" {
+    let s = trio()
+    let started = play(mut s, .RunAsked { ticket: 1, unit: CLEANUP }, 0)
+    assert spawns(started) == [CLEANUP] && ran_ok(started, 1)
+    assert reply_refuses(play(mut s, .RunAsked { ticket: 2, unit: CLEANUP }, 1), "cleanup is already running")
+}
+
+test "a job run is refused for a process, during the before process and during shutdown" {
+    let s = trio()
+    assert reply_refuses(play(mut s, .RunAsked { ticket: 1, unit: WEB }, 0), "web.1 is not a job")
+    assert reply_refuses(play(mut s, .RunAsked { ticket: 2, unit: 42 }, 0), "42")
+    let preparing = booted([cleanup(), migrate()], settings())
+    assert reply_refuses(play(mut preparing, .RunAsked { ticket: 3, unit: 0 }, 0), "--before")
+    let _ = signal(mut s, .Term, 1)
+    assert reply_refuses(play(mut s, .RunAsked { ticket: 4, unit: CLEANUP }, 2), "shutdown")
+}
+
+test "a job that cannot spawn answers the run with an error and stops nothing" {
+    let s = trio()
+    let _ = step(mut s, .RunAsked { ticket: 1, unit: CLEANUP }, 0)
+    let failed = step(mut s, .SpawnFailed { unit: CLEANUP, reason: "not found" }, 0)
+    assert reply_refuses(failed, "cleanup failed to start: not found")
+    assert signals(failed).is_empty() && s.healthy()
+}
+
+test "a failing job is logged and everything keeps running" {
+    let s = trio()
+    let _ = play(mut s, .JobDue { unit: CLEANUP }, 0)
+    let actions = exit_code(mut s, CLEANUP, 1, 1)
+    assert logged(actions, "cleanup exited with code 1") && signals(actions).is_empty()
+    assert s.healthy() && s.state(CLEANUP) == .Exited { exit: .Code { code: 1 } }
+}
+
+test "a job past its time limit is stopped, then killed, without affecting the exit code" {
+    let s = booted([web(), cleanup()], Settings { job_timeout_ms: .Some(1000), ..settings() })
+    let _ = play(mut s, .JobDue { unit: 1 }, 500)
+    assert s.next_deadline_ms() == .Some(1500u64)
+    let late = play(mut s, .Tick, 1500)
+    assert signals(late) == [(pid(1), 15)] && logged(late, "cleanup ran past its time limit")
+    assert s.next_deadline_ms() == .Some(9500u64)
+    assert signals(play(mut s, .Tick, 9500)) == [(pid(1), 9)]
+    assert finish_code(exit(mut s, 1, .Signal { number: 9 }, 9501)) == .None
+    let _ = signal(mut s, .Term, 9600)
+    assert finish_code(exit_code(mut s, WEB, 0, 9601)) == .Some(0u8)
+}
+
+test "a job whose stop deadline passes during shutdown is killed there and counts for 137" {
+    let s = booted([web(), cleanup()], Settings { job_timeout_ms: .Some(1000), ..settings() })
+    let _ = play(mut s, .JobDue { unit: 1 }, 0)
+    let _ = play(mut s, .Tick, 1000)
+    let _ = signal(mut s, .Term, 2000)
+    let _ = exit_code(mut s, WEB, 0, 2001)
+    assert s.next_deadline_ms() == .Some(9000u64)
+    assert signals(play(mut s, .Tick, 9000)) == [(pid(1), 9)]
+    assert finish_code(exit(mut s, 1, .Signal { number: 9 }, 9001)) == .Some(137u8)
+}
+
+test "a time limit too large to add never traps" {
+    let s = booted([web(), cleanup()], Settings { job_timeout_ms: .Some(18446744073709551615), ..settings() })
+    let _ = play(mut s, .JobDue { unit: 1 }, 5)
+    assert signals(play(mut s, .Tick, 6)).is_empty()
+}
+
+test "an exit of an unknown process is ignored" {
+    let s = trio()
+    assert step(mut s, .Exited { pid: 4242, exit: .Code { code: 1 } }, 0).is_empty()
+    assert s.healthy()
+}
+
+test "a unit moves from waiting to running to stopping to exited" {
+    let s = Supervisor.new([web()], settings())
+    assert s.state(WEB) == .Waiting && !s.healthy()
+    let _ = play(mut s, .Boot, 0)
+    assert s.state(WEB) == .Running { pid: pid(WEB) } && s.healthy()
+    let _ = signal(mut s, .Term, 1)
+    assert s.state(WEB) == .Stopping { pid: pid(WEB) } && !s.healthy()
+    let _ = exit_code(mut s, WEB, 0, 2)
+    assert s.state(WEB) == .Exited { exit: .Code { code: 0 } }
+}
+
+test "a second process failing during the shutdown does not change the exit code" {
+    let s = trio()
+    let _ = exit_code(mut s, WEB, 3, 0)
+    assert finish_code(exit_code(mut s, WORKER, 4, 1)) == .Some(3u8)
+}

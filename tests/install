@@ -1,0 +1,138 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/um-install.XXXXXX")
+RELEASE=$WORK/release
+DEST="$WORK/my tools"
+
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT TERM HUP
+
+fail() { echo "FAIL $*" >&2; cat "$WORK/log" >&2; exit 1; }
+passed() { echo "ok   $*"; }
+
+publish() {
+  local target
+  rm -rf "$RELEASE"
+  mkdir -p "$RELEASE"
+  for target in linux-x86_64 linux-arm64 macos-arm64; do
+    printf '#!/bin/sh\necho %s %s\n' "$1" "$target" >"$RELEASE/undermind-$target"
+  done
+  if command -v sha256sum >/dev/null; then
+    (cd "$RELEASE" && sha256sum undermind-* >SHA256SUMS)
+  else
+    (cd "$RELEASE" && shasum -a 256 undermind-* >SHA256SUMS)
+  fi
+}
+
+fake() {
+  mkdir -p "$(dirname "$1")"
+  printf '#!/bin/sh\n%s\n' "$2" >"$1"
+  chmod 755 "$1"
+}
+
+fake_system() {
+  fake "$WORK/$1/uname" "case \$1 in -s) echo $2 ;; -m) echo $3 ;; esac"
+  fake "$WORK/$1/sysctl" "echo ${4:-0}"
+}
+
+only_tools() {
+  local tool
+  for tool in uname mktemp mkdir chmod cp mv rm awk sha256sum shasum sysctl; do
+    command -v "$tool" >/dev/null || continue
+    fake "$WORK/$1/$tool" "PATH='$PATH' exec $tool \"\$@\""
+  done
+}
+
+install_with() {
+  local status=0
+  mkdir -p "$WORK/tmp" "$WORK/home"
+  env -i PATH="$PATH" HOME="$WORK/home" TMPDIR="$WORK/tmp" \
+    UNDERMIND_BASE_URL="file://$RELEASE" INSTALL_PATH="$DEST" "$@" \
+    "$(command -v sh)" "$ROOT/install.sh" >"$WORK/log" 2>&1 || status=$?
+  [[ -z $(ls -A "$WORK/tmp") ]] || fail "temporary files stay behind"
+  [[ -z $(find "$WORK" -name '.undermind.*') ]] || fail "a staged binary stays behind"
+  return "$status"
+}
+
+refuses() {
+  local message=$1
+  shift
+  ! install_with "$@" || fail "expected a refusal: $message"
+  grep -q -- "$message" "$WORK/log" || fail "the error does not say: $message"
+}
+
+says() { [[ $("$1") == "$2 "* ]] || fail "$1 is not $2"; }
+
+publish v1
+install_with || fail "install"
+[[ -x $DEST/undermind ]] || fail "the binary is not executable"
+says "$DEST/undermind" v1
+grep -q 'add it to your PATH' "$WORK/log" || fail "no PATH hint"
+install_with PATH="$DEST:$PATH" || fail "install on PATH"
+! grep -q 'add it to your PATH' "$WORK/log" || fail "a PATH hint for a directory on PATH"
+passed "installs to INSTALL_PATH"
+
+install_with INSTALL_PATH="$WORK/a/b/bin" || fail "install into a missing directory"
+says "$WORK/a/b/bin/undermind" v1
+passed "creates a missing directory"
+
+publish v2
+install_with || fail "update"
+says "$DEST/undermind" v2
+passed "replaces an old binary"
+
+publish v3
+for file in "$RELEASE"/undermind-*; do echo tampered >>"$file"; done
+refuses 'checksum mismatch'
+says "$DEST/undermind" v2
+refuses 'checksum mismatch' INSTALL_PATH="$WORK/empty"
+[[ ! -e $WORK/empty/undermind ]] || fail "a tampered binary was installed"
+passed "a wrong checksum installs nothing"
+
+: >"$RELEASE/SHA256SUMS"
+refuses 'has no entry'
+rm "$RELEASE"/undermind-*
+refuses 'cannot download'
+says "$DEST/undermind" v2
+passed "a missing entry or asset fails"
+
+: >"$WORK/file"
+refuses 'cannot create' INSTALL_PATH="$WORK/file/bin"
+passed "an unusable INSTALL_PATH fails"
+
+publish v4
+fake_system intel Darwin x86_64
+refuses 'Intel Macs' PATH="$WORK/intel:$PATH"
+fake_system bsd FreeBSD amd64
+refuses 'no binary for FreeBSD' PATH="$WORK/bsd:$PATH"
+passed "refuses an Intel Mac and an unknown system"
+
+for system in "Linux amd64 linux-x86_64" "Linux aarch64 linux-arm64" "Darwin x86_64 macos-arm64 1"; do
+  read -r os cpu target translated <<<"$system"
+  fake_system "$target" "$os" "$cpu" "$translated"
+  install_with PATH="$WORK/$target:$PATH" || fail "install on $os $cpu"
+  [[ $("$DEST/undermind") == "v4 $target" ]] || fail "$os $cpu did not get $target"
+done
+passed "picks the binary for the system, also under Rosetta"
+
+only_tools bare
+refuses 'curl or wget is required' PATH="$WORK/bare"
+only_tools wget
+fake "$WORK/wget/wget" "echo \"\$4\" >>'$WORK/urls'; exec cp '$RELEASE'/\"\${4##*/}\" \"\$3\""
+install_with PATH="$WORK/wget" || fail "install with wget"
+says "$DEST/undermind" v4
+passed "falls back to wget"
+
+: >"$WORK/urls"
+install_with PATH="$WORK/wget" UNDERMIND_BASE_URL= || fail "latest release"
+install_with PATH="$WORK/wget" UNDERMIND_BASE_URL= UNDERMIND_VERSION=v0.1.0 || fail "tagged release"
+repo=https://github.com/eznix86/undermind/releases
+grep -q "^$repo/latest/download/SHA256SUMS$" "$WORK/urls" || fail "wrong URL for the latest release"
+grep -q "^$repo/download/v0.1.0/SHA256SUMS$" "$WORK/urls" || fail "wrong URL for a tag"
+passed "downloads the latest release or a tag"
+
+sed '$d' "$ROOT/install.sh" | env -i PATH="$WORK/bare" "$(command -v sh)" >"$WORK/log" 2>&1 || fail "a cut script failed"
+[[ ! -s $WORK/log ]] || fail "a cut script ran something"
+passed "a cut download runs nothing"

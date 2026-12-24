@@ -1,0 +1,55 @@
+namespace undermind
+
+priv bundle Offline = { std.sys.Clock.Test, Platform.Fake, std.sys.Stdio.Capture }
+
+priv fn stderr_of() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.CaptureControl.stderr_text() ?? "not UTF-8"
+}
+
+priv fn stdout_of() -> str needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.CaptureControl.stdout_text() ?? "not UTF-8"
+}
+
+priv fn one_process(state: str) -> StatusReport {
+    let web = ProcessStatus {
+        name: "web",
+        instance: .Some(1),
+        state: state.clone(),
+        pid: .None,
+        port: .None,
+        required: true,
+    }
+    StatusReport { healthy: state == "running", processes: [web], jobs: [] }
+}
+
+test "status prints the table and exits 0 only when healthy" {
+    provide { Offline } {
+        Fake.answer_with(encode_reply(.Report { report: one_process("running") }))
+        assert run_client("/s", .Status) == 0
+        assert stdout_of().contains("web.1  running")
+        Fake.answer_with(encode_reply(.Report { report: one_process("exited 1") }))
+        assert run_client("/s", .Status) == 1
+    }
+}
+
+test "a refused request says why and exits 1" {
+    provide { Offline } {
+        Fake.answer_with(encode_reply(.Refused { error: "web.1 is already restarting" }))
+        assert run_client("/s", .Restart { target: "web" }) == 1
+        assert stderr_of() == "undermind: web.1 is already restarting\n"
+    }
+}
+
+test "a socket nobody serves is reported by its path" {
+    provide { Offline } {
+        assert run_client("/nobody.sock", .Status) == 1
+        assert stderr_of() == "undermind: cannot reach undermind at /nobody.sock\n"
+    }
+}
+
+test "a connection closed without a reply counts as not reaching undermind" {
+    provide { Offline } {
+        assert run_client("/s", .Run { target: "clean" }) == 1
+        assert stderr_of() == "undermind: cannot reach undermind at /s\n"
+    }
+}

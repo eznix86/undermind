@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      UNDERMIND_LINUX: dist/undermind-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the builder image
+        run: docker build -t undermind-builder -f docker/builder.Dockerfile docker
+      - name: Check, lint and test
+        run: |
+          docker run --rm -v "$PWD:/w:ro" undermind-builder bash -euo pipefail -c '
+            mkdir /tmp/w
+            cp -R /w/src /w/package.* /tmp/w
+            cd /tmp/w
+            blood pkg fetch
+            blood check
+            blood lint src 2>&1 | tee /tmp/lint
+            grep -qx "ok: 0 lint findings" /tmp/lint
+            blood test
+          '
+      - run: scripts/build ${{ matrix.target }}
+      - run: tests/acceptance/run linux
+      - run: tests/examples
+      - run: tests/install
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      UNDERMIND_MACOS: dist/undermind-macos-arm64
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Blood
+        run: |
+          version=$(sed -n 's/^ARG BLOOD_VERSION=//p' docker/builder.Dockerfile)
+          curl -fsSLo "$RUNNER_TEMP/blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - name: Check, lint and test
+        shell: bash
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint src 2>&1 | tee "$RUNNER_TEMP/lint"
+          grep -qx "ok: 0 lint findings" "$RUNNER_TEMP/lint"
+          blood test
+      - run: scripts/build macos-arm64
+      - run: tests/acceptance/run macos
+      - run: tests/playground
+      - run: tests/install

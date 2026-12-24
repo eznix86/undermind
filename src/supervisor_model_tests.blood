@@ -1,0 +1,356 @@
+namespace undermind
+
+priv const GRACE_MS: u64 = 5
+priv const JOB_LIMIT_MS: u64 = 10
+priv const ASKS: u64 = 2
+
+impl std.Hash for Ledger {
+    fn hash(v: Self) -> u64 { std.Hash.hash("${v}") }
+}
+
+/// What the outside world knows about one unit's process, learnt only from events and actions.
+@derive(Copy, Eq, Hash, Show)
+priv enum Fate { Gone, Starting, Alive, Termed, Killed, Leaderless }
+
+@derive(Eq, Hash)
+priv struct World {
+    book: Ledger
+    children: Vec<Fate>
+    unacknowledged: Vec<u64>
+    open: Vec<u64>
+    asked: u64
+    must_stop: bool
+    finished: bool
+    fault: Option<str>
+}
+
+@derive(Copy)
+priv enum Move {
+    Start,
+    FailStart,
+    Die { unit: u64, exit: Exit },
+    Empty { unit: u64 },
+    Stop,
+    Reload,
+    Due { unit: u64 },
+    Elapse,
+    Restart { first: u64, last: u64 },
+    Run { unit: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum Temper { Obliging, Stubborn, Straggling }
+
+priv struct Machine {
+    units: Vec<Unit>
+    cron_active: bool
+    temper: Temper
+}
+
+priv fn Machine.settings(m: Machine) -> Settings {
+    Settings { grace_ms: GRACE_MS, job_timeout_ms: .Some(JOB_LIMIT_MS), cron_active: m.cron_active }
+}
+
+priv fn Machine.supervisor(m: Machine, book: Ledger) -> Supervisor {
+    Supervisor { units: m.units.clone(), settings: m.settings(), book: book.clone() }
+}
+
+impl verify.Named<Move> for Machine {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            .Start => "start",
+            .FailStart => "fail to start",
+            .Die { unit, exit } => "unit ${unit} ${exit}",
+            .Empty { unit } => "group ${unit} empties",
+            .Stop => "stop",
+            .Reload => "reload",
+            .Due { unit } => "due ${unit}",
+            .Elapse => "elapse",
+            .Restart { first, last } => "restart ${first}..${last}",
+            .Run { unit } => "run ${unit}",
+        }
+    }
+}
+
+impl verify.Model<World, Move> for Machine {
+    fn init(m: Self, mut out: Vec<World>) {
+        let s = Supervisor.new(m.units.clone(), m.settings())
+        let actions = step(mut s, .Boot, 0)
+        let w = World {
+            book: s.book.clone(),
+            children: [Fate.Gone for _ in m.units],
+            unacknowledged: [],
+            open: [],
+            asked: 0,
+            must_stop: false,
+            finished: false,
+            fault: .None,
+        }
+        w.observe(actions)
+        out.push(w)
+    }
+
+    fn actions(m: Self, w: World, mut out: Vec<Move>) {
+        if w.finished { return }
+        if !w.unacknowledged.is_empty() {
+            out.push(.Start)
+            out.push(.FailStart)
+            return
+        }
+        for unit in 0..m.units.len() {
+            let child = w.children[unit]
+            if child is .Leaderless {
+                if m.temper is .Obliging { out.push(.Empty { unit }) }
+            } else if child != .Gone && !(m.temper is .Stubborn && child is .Termed) {
+                out.push(.Die { unit, exit: .Code { code: 0 } })
+                out.push(.Die { unit, exit: .Code { code: 3 } })
+                out.push(.Die { unit, exit: .Signal { number: 9 } })
+            }
+            if m.units[unit].role is .Job { out.push(.Due { unit }) }
+        }
+        out.push(.Stop)
+        out.push(.Reload)
+        if m.supervisor(w.book).next_deadline_ms() is .Some(_) { out.push(.Elapse) }
+        if w.asked < ASKS {
+            for first in 0..m.units.len() {
+                out.push(.Run { unit: first })
+                for last in first..m.units.len() { out.push(.Restart { first, last }) }
+            }
+        }
+    }
+
+    fn step(m: Self, w: World, a: Move) -> Option<World> {
+        let next = w.clone()
+        let s = m.supervisor(w.book)
+        let now: u64 = 0
+        let event: Event = match a {
+            .Start => {
+                let unit = next.take_spawn()
+                next.children[unit] = .Alive
+                .Spawned { unit, pid: pid(unit) }
+            }
+            .FailStart => {
+                let unit = next.take_spawn()
+                next.children[unit] = .Gone
+                if !(m.units[unit].role is .Job) { next.must_stop = true }
+                .SpawnFailed { unit, reason: "refused" }
+            }
+            .Die { unit, exit } => {
+                let unasked = w.children[unit] is .Alive
+                let fatal = match m.units[unit].role {
+                    .Required => unasked,
+                    .Before => !(exit is .Code(0)),
+                    .CanDie | .Job => false,
+                }
+                if fatal { next.must_stop = true }
+                next.children[unit] = if w.children[unit] is .Termed { .Leaderless } else { .Gone }
+                .Exited { pid: pid(unit), exit }
+            }
+            .Empty { unit } => {
+                next.children[unit] = .Gone
+                .GroupEmptied { pid: pid(unit) }
+            }
+            .Stop => {
+                next.must_stop = true
+                .Signalled { signal: .Term }
+            }
+            .Reload => .Signalled { signal: .Hup },
+            .Due { unit } => .JobDue { unit },
+            .Elapse => {
+                now = s.next_deadline_ms() ?? 0
+                .Tick
+            }
+            .Restart { first, last } => .RestartAsked { ticket: next.ask(), units: [u for u in first..=last] },
+            .Run { unit } => .RunAsked { ticket: next.ask(), unit },
+        }
+        let actions = step(mut s, move event, now)
+        s.rebase(now)
+        next.book = s.book.clone()
+        next.cancel_spawns(s)
+        next.observe(actions)
+        .Some(next)
+    }
+
+    fn check(m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let s = m.supervisor(w.book)
+        if w.fault is .Some(what) { broken.push(violation(what)) }
+        for unit in 0..m.units.len() {
+            let agrees = match s.state(unit) {
+                .Running { .. } => w.children[unit] is .Alive,
+                .Stopping { .. } => w.children[unit] is .Termed | .Killed | .Leaderless,
+                .Waiting => w.children[unit] is .Gone | .Starting,
+                .Exited { .. } => w.children[unit] is .Gone,
+            }
+            if !agrees { broken.push(violation("the reported state does not match the process")) }
+        }
+        if w.must_stop && w.unacknowledged.is_empty() {
+            if w.children.contains(.Alive) { broken.push(violation("a group was not told to stop")) }
+            if w.all_gone() && !w.finished { broken.push(violation("nothing is alive but no finish")) }
+        }
+    }
+}
+
+priv fn violation(what: str) -> verify.FailureId {
+    verify.FailureId.invariant("supervisor", .Custom(what.clone()))
+}
+
+/// Time only matters relative to now, so every stored instant moves back as time passes.
+priv fn Supervisor.rebase(mut s: Supervisor, elapsed: u64) {
+    for i in 0..s.book.lives.len() {
+        if s.book.lives[i] is .Lingering { pid, since_ms, kill_at, exit } {
+            s.book.lives[i] = .Lingering {
+                pid,
+                since_ms: since_ms.saturating_sub(elapsed),
+                kill_at: kill_at.saturating_sub(elapsed),
+                exit,
+            }
+        }
+        if s.book.lives[i] is .Alive { pid, since_ms, stop } {
+            let moved: Stop = match stop {
+                .Asked { kill_at } => .Asked { kill_at: kill_at.saturating_sub(elapsed) },
+                .NotAsked => .NotAsked,
+                .Killed => .Killed,
+            }
+            s.book.lives[i] = .Alive { pid, since_ms: since_ms.saturating_sub(elapsed), stop: moved }
+        }
+    }
+}
+
+priv fn World.ask(mut w: World) -> u64 {
+    let ticket = w.asked
+    w.asked += 1
+    w.open.push(ticket)
+    ticket
+}
+
+priv fn World.take_spawn(mut w: World) -> u64 {
+    let unit = w.unacknowledged[0]
+    w.unacknowledged.retain { u => u != unit }
+    unit
+}
+
+/// The loop does not start a spawn the supervisor has since given up on.
+priv fn World.cancel_spawns(mut w: World, s: Supervisor) {
+    for unit in w.unacknowledged.clone() {
+        if s.is_spawning(unit) { continue }
+        w.unacknowledged.retain { u => u != unit }
+        w.children[unit] = .Gone
+    }
+}
+
+priv fn World.all_gone(w: World) -> bool {
+    for child in w.children {
+        if child != .Gone { return false }
+    }
+    true
+}
+
+priv fn World.observe(mut w: World, actions: Vec<Action>) {
+    for action in actions {
+        match action {
+            .Spawn { unit } => {
+                if w.children[unit] != .Gone { w.flag("two processes for one unit") }
+                if w.must_stop { w.flag("spawned after shutdown began") }
+                w.children[unit] = .Starting
+                w.unacknowledged.push(unit)
+            }
+            .SignalGroup { pid, signal } => w.signalled((pid - 100).to_u64(), signal),
+            .Reply { ticket, .. } => {
+                if !w.open.contains(ticket) { w.flag("a ticket was answered twice") }
+                w.open.retain { t => t != ticket }
+            }
+            .Finish { .. } => {
+                if w.finished { w.flag("finished twice") }
+                if !w.all_gone() { w.flag("finished with a live process") }
+                if !w.open.is_empty() { w.flag("finished with an unanswered ticket") }
+                w.finished = true
+            }
+            .Log { .. } => {}
+        }
+    }
+}
+
+priv fn World.signalled(mut w: World, unit: u64, signal: i32) {
+    if w.children[unit] is .Gone | .Starting { w.flag("signalled a group after its exit") }
+    if signal == 15 {
+        if w.children[unit] is .Killed { w.flag("asked a killed group to stop") }
+        if !(w.children[unit] is .Leaderless) { w.children[unit] = .Termed }
+    } else if signal == 9 {
+        if w.children[unit] is .Killed { w.flag("killed a group twice") }
+        w.children[unit] = if w.children[unit] is .Leaderless { .Gone } else { .Killed }
+    }
+}
+
+priv fn World.flag(mut w: World, what: str) {
+    if w.fault is .None { w.fault = .Some(what.clone()) }
+}
+
+@derive(Copy, Eq)
+priv enum Holds { Stopping, Finished, TicketOpen, AllAnswered }
+
+@derive(Copy, Eq)
+priv enum Progress { Acknowledged, Exit { unit: u64 }, Time }
+
+impl verify.Temporal<World, Move, Holds, Progress> for Machine {
+    fn holds(_m: Self, p: Holds, w: World) -> bool {
+        match p {
+            .Stopping => w.must_stop,
+            .Finished => w.finished,
+            .TicketOpen => !w.open.is_empty(),
+            .AllAnswered => w.open.is_empty(),
+        }
+    }
+
+    fn law(_m: Self, a: Move) -> Option<Progress> {
+        match a {
+            .Start | .FailStart => .Some(.Acknowledged),
+            .Die { unit, .. } => .Some(.Exit { unit }),
+            .Elapse => .Some(.Time),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: Progress) -> u8 {
+        match law {
+            .Acknowledged => 0,
+            .Time => 1,
+            .Exit { unit } => 2u8 + unit.to_u8(),
+        }
+    }
+
+    fn properties(m: Self, mut props: Vec<verify.Property<Holds>>, mut fair: Vec<verify.Fairness<Progress>>) {
+        props.push(.LeadsTo { trigger: .Stopping, response: .Finished })
+        props.push(.LeadsTo { trigger: .TicketOpen, response: .AllAnswered })
+        fair.push(.Weak { law: .Acknowledged })
+        fair.push(.Strong { law: .Time })
+        for unit in 0..m.units.len() { fair.push(.Strong { law: .Exit { unit } }) }
+    }
+}
+
+priv fn holds_safely(move m: Machine) needs { std.test.Asserts } {
+    let spec = verify.spec<Machine, World, Move>(move m)
+    let space = spec.explore(.{ name: "supervisor" })
+    spec.liveness(space, .{ name: "supervisor" })
+}
+
+test "a required, a can-die and a job keep every safety rule and always finish a shutdown" {
+    holds_safely(Machine { units: [web(), worker(), cleanup()], cron_active: false, temper: .Obliging })
+}
+
+test "children that ignore SIGTERM cannot stop a shutdown or a restart from completing" {
+    holds_safely(Machine { units: [web(), worker(), cleanup()], cron_active: false, temper: .Stubborn })
+}
+
+test "members that outlive their leader cannot stop a shutdown or a restart from completing" {
+    holds_safely(Machine { units: [web(), worker(), cleanup()], cron_active: false, temper: .Straggling })
+}
+
+test "the rules hold while the before process gates the start" {
+    holds_safely(Machine { units: [web(), worker(), cleanup(), migrate()], cron_active: false, temper: .Obliging })
+}
+
+test "the rules hold without a required process, with and without a schedule" {
+    for cron_active in [false, true] {
+        holds_safely(Machine { units: [worker(), cleanup()], cron_active, temper: .Obliging })
+    }
+}

@@ -1,0 +1,18 @@
+namespace undermind
+
+test "status lists processes and jobs with their next run, but not the --before process" {
+    provide { Faked } {
+        let options = Options { before: .Some("migrate"), cron: ["clean=0 3 * * *"] }
+        let engine = rigged("migrate: m\nweb: serve\nclean: c\n", options)?
+        let watcher = watching()?
+        Fake.exit(WEB_PID, .Code { code: 0 })
+        spin(mut engine, watcher, 2)
+        let report = asked_status(mut engine, watcher)
+        assert report.healthy
+        assert [p.name.clone() for p in report.processes] == ["web"]
+        assert report.processes[0].state == "running"
+        assert report.jobs[0].state == "waiting"
+        assert report.jobs[0].next_run == .Some("1970-01-01T03:00:00+00:00")
+        std.sys.Signals.close(move watcher)?
+    }
+}

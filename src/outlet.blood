@@ -1,0 +1,135 @@
+namespace undermind
+
+priv const HIGH_WATER: u64 = 262_144
+
+pub struct Outlet {
+    priv fd: i32
+    priv queue: Vec<u8> = []
+    priv sent: u64 = 0
+    priv torn: bool = false
+    priv resting: bool = false
+    priv closed: bool = false
+}
+
+pub fn Outlet.new(fd: i32) -> Outlet {
+    Outlet { fd }
+}
+
+pub fn Outlet.pending(o: Outlet) -> u64 {
+    o.queue.len() - o.sent
+}
+
+pub fn Outlet.has_room(o: Outlet) -> bool {
+    o.pending() < HIGH_WATER
+}
+
+pub fn Outlet.append(mut o: Outlet, format: LogFormat, source: LogSource, width: u64, wall_ns: i64, line: [u8]) {
+    if !o.closed { write_line(format, source, width, wall_ns, line, mut o.queue) }
+}
+
+pub fn Outlet.flush(mut o: Outlet) needs { Platform } {
+    o.resting = false
+    let written: u64 = 0
+    while o.pending() > 0 && written < HIGH_WATER {
+        let end = o.chunk_end()
+        match Platform.write(o.fd, o.queue.view_of()[o.sent..end]) {
+            .Wrote { count } => {
+                if count == 0 { break }
+                o.sent += count
+                written += count
+                o.torn = o.queue[o.sent - 1] != '\n'
+            },
+            .Full => break,
+            .Refused => {
+                o.resting = true
+                break
+            }
+            .Closed => o.discard(),
+        }
+    }
+    o.compact()
+}
+
+/// Pipe writes up to `PIPE_BUF` are atomic, so chunks end on a line where they can.
+priv fn Outlet.chunk_end(o: Outlet) -> u64 {
+    let limit = std.num.min(o.queue.len(), o.sent + WRITE_CHUNK)
+    let end = limit
+    while end > o.sent {
+        if o.queue[end - 1] == '\n' { return end }
+        end -= 1
+    }
+    limit
+}
+
+priv fn Outlet.discard(mut o: Outlet) {
+    o.closed = true
+    o.torn = false
+    o.queue.clear()
+    o.sent = 0
+}
+
+priv fn Outlet.compact(mut o: Outlet) {
+    if o.sent == o.queue.len() {
+        o.queue.clear()
+        o.sent = 0
+    } else if o.sent > o.queue.len() / 2 {
+        o.queue = o.queue.view_of()[o.sent..].to_vec()
+        o.sent = 0
+    }
+}
+
+pub struct Console {
+    priv format: LogFormat
+    priv width: u64
+    priv out: Outlet
+    priv err: Outlet
+}
+
+pub fn Console.new(format: LogFormat, labels: Vec<str>) -> Console needs { Platform } {
+    let width: u64 = 0
+    for label in labels { width = std.num.max(width, label.len()) }
+    Console { format, width, out: Outlet.new(Platform.log_fd(1)), err: Outlet.new(Platform.log_fd(2)) }
+}
+
+pub fn Console.print(mut c: Console, source: LogSource, lines: Vec<Vec<u8>>) needs { std.sys.Clock } {
+    let wall_ns = std.sys.Clock.wall().ns
+    for line in lines {
+        match source.stream {
+            .Stdout => c.out.append(c.format, source, c.width, wall_ns, line.view_of()),
+            .Stderr => c.err.append(c.format, source, c.width, wall_ns, line.view_of()),
+        }
+    }
+}
+
+pub fn Console.say(mut c: Console, message: str) needs { std.sys.Clock } {
+    c.print(own_source(), [std.bytes.of_str(message)])
+}
+
+pub fn own_source() -> LogSource {
+    LogSource { process: "undermind", instance: .None, stream: .Stderr, label: "undermind" }
+}
+
+pub fn Console.has_room(c: Console, stream: Stream) -> bool {
+    match stream {
+        .Stdout => c.out.has_room(),
+        .Stderr => c.err.has_room(),
+    }
+}
+
+pub fn Console.is_drained(c: Console) -> bool {
+    c.out.pending() == 0 && c.err.pending() == 0
+}
+
+pub fn Console.flush(mut c: Console) needs { Platform } {
+    if !c.err.torn { c.out.flush() }
+    if !c.out.torn { c.err.flush() }
+}
+
+pub fn Console.watch(c: Console, mut watches: Vec<Watch>) {
+    if c.out.pending() > 0 && !c.out.resting && !c.err.torn {
+        watches.push(Watch { fd: c.out.fd, write: true, ready: false })
+    }
+    if c.err.pending() > 0 && !c.err.resting && !c.out.torn {
+        watches.push(Watch { fd: c.err.fd, write: true, ready: false })
+    }
+}

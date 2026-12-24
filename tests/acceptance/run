@@ -1,0 +1,160 @@
+#!/bin/bash
+set -euo pipefail
+
+SUITE=$(cd "$(dirname "$0")" && pwd)
+PARALLEL=6
+CASE_LIMIT=150
+
+usage() { echo "usage: run [linux|macos] [case...]" >&2; exit 2; }
+die() { echo "$*" >&2; exit 2; }
+
+platforms="linux macos"
+case ${1:-} in
+  linux | macos) platforms=$1; shift ;;
+  -*) usage ;;
+esac
+
+need_binary() {
+  local variable=$1 how=$2
+  [[ -n ${!variable:-} ]] || die "$variable is not set. Build the binary from the repository root:
+  $how"
+  [[ -f ${!variable} && -x ${!variable} ]] || die "$variable=${!variable} is not an executable file"
+  export "$variable=$(cd "$(dirname "${!variable}")" && pwd)/$(basename "${!variable}")"
+}
+
+target_of() {
+  case $1 in
+    arm64 | aarch64) echo "$2-arm64" ;;
+    *) echo "$2-x86_64" ;;
+  esac
+}
+
+build_hint() {
+  echo "scripts/build $1
+  export $2=\$PWD/dist/undermind-$1"
+}
+
+for platform in $platforms; do
+  case $platform in
+    linux)
+      need_binary UNDERMIND_LINUX "$(build_hint "$(target_of "$(docker version --format '{{.Server.Arch}}')" linux)" UNDERMIND_LINUX)"
+      ;;
+    macos)
+      need_binary UNDERMIND_MACOS "$(build_hint "$(target_of "$(uname -m)" macos)" UNDERMIND_MACOS)"
+      ;;
+  esac
+done
+
+matches_filter() {
+  local name=$1 filter
+  shift
+  (($#)) || return 0
+  for filter in "$@"; do
+    [[ $name == *"$filter"* ]] && return 0
+  done
+  return 1
+}
+
+# Cron cases go first so that their wait for a minute boundary overlaps the rest.
+cases=()
+for group in '*-cron-*' '*-log-100mb' '*'; do
+  for platform in $platforms; do
+    for file in "$SUITE/$platform"/$group.sh; do
+      [[ -e $file ]] || continue
+      name=$platform/$(basename "$file" .sh)
+      [[ " ${cases[*]-} " == *" $name "* ]] && continue
+      matches_filter "$name" "$@" && cases+=("$name")
+    done
+  done
+done
+((${#cases[@]})) || die "no case matches: $*"
+
+RESULTS=$(mktemp -d "${TMPDIR:-/tmp}/um-results.XXXXXX")
+export RUN_ID=$$
+pids=()
+
+stop_all() {
+  local pid
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    ((pid)) && kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+  wait
+  rm -rf "$RESULTS"
+}
+trap stop_all EXIT
+trap 'exit 130' INT TERM HUP
+
+build_image() {
+  local name=$1
+  docker build -q -t "undermind-accept-$name" -f "$SUITE/images/$name.Dockerfile" "$RESULTS/context" \
+    >"$RESULTS/build.log" 2>&1 || { cat "$RESULTS/build.log" >&2; die "building the $name image failed"; }
+}
+
+if [[ " ${cases[*]} " == *" linux/"* ]]; then
+  mkdir "$RESULTS/context"
+  cp "$UNDERMIND_LINUX" "$RESULTS/context/undermind"
+  chmod 755 "$RESULTS/context/undermind"
+  for image in shell direct health zones; do build_image "$image"; done
+fi
+
+now_ms() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time * 1000'; }
+seconds() { printf '%d.%d' $(($1 / 1000)) $(($1 % 1000 / 100)); }
+
+launch() {
+  local i=$1 name=${cases[$1]}
+  (
+    began=$(now_ms)
+    status=0
+    CASE_NAME=${name//\//-} SUITE=$SUITE /bin/bash "$SUITE/$name.sh" >"$RESULTS/$i.log" 2>&1 || status=$?
+    echo "$status $(($(now_ms) - began))" >"$RESULTS/$i.tmp"
+    mv "$RESULTS/$i.tmp" "$RESULTS/$i.status"
+  ) &
+  pids[i]=$!
+  deadline[i]=$((SECONDS + CASE_LIMIT))
+}
+
+report() {
+  local i=$1 status elapsed
+  read -r status elapsed <"$RESULTS/$i.status"
+  if ((status == 0)); then
+    printf 'ok    %-44s %6ss\n' "${cases[i]}" "$(seconds "$elapsed")"
+  else
+    printf 'FAIL  %-44s %6ss\n' "${cases[i]}" "$(seconds "$elapsed")"
+    sed 's/^/      /' "$RESULTS/$i.log"
+    failed=$((failed + 1))
+  fi
+}
+
+set -m
+deadline=()
+next=0
+running=0
+failed=0
+began=$(now_ms)
+while ((next < ${#cases[@]} || running > 0)); do
+  while ((running < PARALLEL && next < ${#cases[@]})); do
+    launch "$next"
+    next=$((next + 1))
+    running=$((running + 1))
+  done
+  for ((i = 0; i < next; i++)); do
+    ((pids[i])) || continue
+    if [[ -e $RESULTS/$i.status ]]; then
+      wait "${pids[i]}" || true
+    elif ((SECONDS > deadline[i])); then
+      kill -TERM -- "-${pids[i]}" 2>/dev/null || true
+      wait "${pids[i]}" 2>/dev/null || true
+      echo "case exceeded ${CASE_LIMIT}s and was stopped" >>"$RESULTS/$i.log"
+      echo "124 $((CASE_LIMIT * 1000))" >"$RESULTS/$i.status"
+    else
+      continue
+    fi
+    pids[i]=0
+    running=$((running - 1))
+    report "$i"
+  done
+  sleep 0.1
+done
+
+echo "$((${#cases[@]} - failed)) passed, $failed failed in $(seconds $(($(now_ms) - began)))s"
+((failed == 0))

@@ -1,0 +1,136 @@
+namespace undermind
+
+priv fn procfile(names: str) -> Vec<Entry> {
+    [Entry { name: name.clone(), command: "./${name}", line: 1 } for name in names.split(" ")]
+}
+
+priv fn planned_from(names: str, options: Options) -> Plan fails { ConfigError } {
+    make_plan(procfile(names), options, parse_cron_rules(options.cron)?)?
+}
+
+priv fn planned(names: str, options: Options) -> Vec<str> fails { ConfigError } {
+    let plan: Plan = planned_from(names, options)?
+    [u.label() for u in plan.units]
+}
+
+priv fn rejected(names: str, options: Options) -> str {
+    try {
+        let _ = planned_from(names, options)?
+        "accepted"
+    } catch {
+        ConfigError { message } => message.clone(),
+    }
+}
+
+test "the before process comes first, then instances in Procfile order, then jobs" {
+    let options: Options = Options { before: .Some("migrate"), cron: ["clean=@daily"], scale: [("web", 2)] }
+    assert planned("clean worker web migrate", options)? == ["migrate", "worker.1", "web.1", "web.2", "clean"]
+}
+
+test "a unit carries its entry's command, its role and no port yet" {
+    let options: Options = Options { before: .Some("migrate"), can_die: ["mailer"] }
+    let plan: Plan = planned_from("web mailer migrate", options)?
+    assert [u.role for u in plan.units] == [Role.Before, Role.Required, Role.CanDie]
+    assert plan.units[2].command == "./mailer"
+    assert plan.units.all { u => u.port is .None }
+}
+
+test "each job carries its rule, and blanks around its name are accepted" {
+    let plan: Plan = planned_from("web clean", Options { cron: ["clean = @daily"] })?
+    assert plan.jobs == [ScheduledJob { unit: 1, rule: parse_cron_rule("clean=@daily")? }]
+}
+
+test "scheduled jobs stay in the plan with no-cron" {
+    let options: Options = Options { cron: ["clean=@daily"], no_cron: true }
+    assert planned("web clean", options)? == ["web.1", "clean"]
+}
+
+test "only and except combine and apply to jobs too" {
+    let options: Options = Options { only: ["web", "worker", "clean", "sync"], except: ["worker", "sync"], cron: ["clean=@daily", "sync=@daily"] }
+    assert planned("web worker mailer clean sync", options)? == ["web.1", "clean"]
+}
+
+test "the before process runs even when only leaves it out" {
+    let options: Options = Options { only: ["web"], before: .Some("migrate") }
+    assert planned("web migrate", options)? == ["migrate", "web.1"]
+}
+
+test "release is skipped unless it is the before process" {
+    assert planned("release web", Options {})? == ["web.1"]
+    assert planned("release web", Options { before: .Some("release") })? == ["release", "web.1"]
+    assert rejected("release web", Options { only: ["release"] }).contains("unless it is the --before")
+    assert rejected("release web", Options { scale: [("release", 1)] }).contains("unless it is the --before")
+    assert rejected("release web", Options { can_die: ["release"] }).contains("unless it is the --before")
+    assert rejected("release web", Options { cron: ["release=@daily"] }).contains("unless it is the --before")
+}
+
+test "naming release is refused even when another entry is the before process" {
+    let options: Options = Options { before: .Some("migrate"), only: ["web", "release"] }
+    assert rejected("release web migrate", options).contains("unless it is the --before")
+}
+
+test "scale zero means no instance" {
+    assert planned("web worker", Options { scale: [("worker", 0)] })? == ["web.1"]
+}
+
+test "an unknown name in any flag is refused with the flag and the name" {
+    assert rejected("web", Options { only: ["wbe"] }).contains("--only names 'wbe'")
+    assert rejected("web", Options { except: ["wbe"] }).contains("--except names 'wbe'")
+    assert rejected("web", Options { scale: [("wbe", 1)] }).contains("--scale names 'wbe'")
+    assert rejected("web", Options { can_die: ["wbe"] }).contains("--can-die names 'wbe'")
+    assert rejected("web", Options { cron: ["wbe=@daily"] }).contains("--cron names 'wbe'")
+    assert rejected("web", Options { before: .Some("wbe") }).contains("--before names 'wbe'")
+}
+
+test "a job cannot be scaled, run first or allowed to die" {
+    let cron: Vec<str> = ["clean=@daily"]
+    assert rejected("web clean", Options { cron: cron.clone(), scale: [("clean", 2)] }).contains("--scale")
+    assert rejected("web clean", Options { cron: cron.clone(), before: .Some("clean") }).contains("--before")
+    assert rejected("web clean", Options { cron, can_die: ["clean"] }).contains("--can-die")
+}
+
+test "the before process cannot be skipped, scaled or allowed to die" {
+    let before: Option<str> = .Some("m")
+    assert rejected("web m", Options { before: before.clone(), except: ["m"] }).contains("--except")
+    assert rejected("web m", Options { before: before.clone(), scale: [("m", 2)] }).contains("--scale")
+    assert rejected("web m", Options { before, can_die: ["m"] }).contains("--can-die")
+}
+
+test "scheduling one entry twice is refused" {
+    assert rejected("web clean", Options { cron: ["clean=@daily", "clean=@hourly"] }).contains("'clean' twice")
+}
+
+test "a schedule without an equals sign is refused" {
+    assert rejected("web", Options { cron: ["web"] }).contains("NAME=SCHEDULE")
+}
+
+test "no-cron is refused when every entry is a job" {
+    let options: Options = Options { cron: ["a=@daily", "b=@daily"], no_cron: true }
+    assert rejected("a b", options).contains("--no-cron")
+    assert planned("a b", Options { cron: ["a=@daily", "b=@daily"] })? == ["a", "b"]
+}
+
+test "a selection that leaves nothing to run is refused" {
+    assert rejected("web", Options { except: ["web"] }).contains("nothing is left")
+    assert rejected("web", Options { scale: [("web", 0)] }).contains("nothing is left")
+    assert rejected("release", Options {}).contains("nothing is left")
+}
+
+test "more instances than there are ports is refused before they are built" {
+    assert rejected("web", Options { scale: [("web", 1000000000)] }).contains("more instances")
+}
+
+test "two instances with one port variable are refused" {
+    let message: str = rejected("web web_2", Options { scale: [("web", 2)] })
+    assert message.contains("web.2") && message.contains("web_2.1") && message.contains("UNDERMIND_PORT_WEB_2")
+}
+
+test "names differing only by dash or case share a port variable" {
+    assert rejected("a-b a_b", Options {}).contains("UNDERMIND_PORT_A_B")
+    assert rejected("web WEB", Options {}).contains("UNDERMIND_PORT_WEB")
+}
+
+test "with no-port there are no port variables to clash" {
+    let options: Options = Options { scale: [("web", 2)], no_port: true }
+    assert planned("web web_2", options)? == ["web.1", "web.2", "web_2.1"]
+}

@@ -1,0 +1,255 @@
+namespace undermind
+
+pub service PortProbe {
+    fn probe(port: u16) -> Probe;
+}
+
+@derive(Copy)
+priv struct Slot {
+    unit: u64
+    pin: Option<u16>
+}
+
+pub fn assign_ports(mut plan: Plan, env: Vec<EnvVar>, no_port: bool) needs { PortProbe } fails { ConfigError } {
+    if no_port {
+        return
+    }
+    let order: Vec<u64> = web_first(plan.units)
+    check_pin_names(plan, order, env)?
+    let slots: Vec<Slot> = read_pins(plan.units, order, env)?
+    let platform: Option<u16> = platform_port(env)?
+    if platform is .Some(port) {
+        check_platform_port(plan.units, slots, port)?
+    }
+    let start: u64 = if platform is .Some(port) { port.to_u64() } else { 3000 }
+    choose_ports(mut plan.units, slots, start)?
+}
+
+pub fn child_env(plan: Plan, unit: u64, env: Vec<EnvVar>, no_port: bool) -> Vec<EnvVar> {
+    let own: Vec<EnvVar> = own_variables(plan, unit, no_port)
+    let result: Vec<EnvVar> = [
+        var.clone() for var in env
+        if var.name != "UNDERMIND_INSTANCE" && !(own.any { set => set.name == var.name })
+    ]
+    for var in own {
+        result.push(var.clone())
+    }
+    result
+}
+
+priv fn own_variables(plan: Plan, unit: u64, no_port: bool) -> Vec<EnvVar> {
+    let process: str = plan.units[unit].name.clone()
+    let own: Vec<EnvVar> = [EnvVar { name: "UNDERMIND_PROCESS", value: process }]
+    if plan.units[unit].instance is .Some(number) {
+        own.push(EnvVar { name: "UNDERMIND_INSTANCE", value: "$number" })
+    }
+    if no_port {
+        return own
+    }
+    if plan.units[unit].port is .Some(port) {
+        own.push(EnvVar { name: "PORT", value: "$port" })
+    }
+    for other in plan.units {
+        if other.instance is .Some(number) && other.port is .Some(port) {
+            own.push(EnvVar { name: port_variable(other.name, number), value: "$port" })
+        }
+    }
+    own
+}
+
+priv fn port_variable(name: str, instance: u64) -> str {
+    let key: str = std.text.ascii_upper_str(name.replace("-", "_"))
+    let base: str = "UNDERMIND_PORT_$key"
+    if instance == 1 { base } else { "${base}_${instance}" }
+}
+
+priv fn variable_of(u: Unit) -> str {
+    port_variable(u.name, u.instance ?? 1)
+}
+
+priv fn web_first(units: Vec<Unit>) -> Vec<u64> {
+    let web: Vec<u64> = []
+    let others: Vec<u64> = []
+    for index in 0..units.len() {
+        if units[index].instance is .Some(_) {
+            if units[index].name == "web" { web.push(index) } else { others.push(index) }
+        }
+    }
+    for index in others {
+        web.push(index)
+    }
+    web
+}
+
+pub fn check_port_variables(units: Vec<Unit>) -> () fails { ConfigError } {
+    let seen: Map<str, str> = Map.new()
+    for index in web_first(units) {
+        let variable: str = variable_of(units[index])
+        if seen.lookup(variable) is .Some(first) {
+            fail ConfigError {
+                message: "$first and ${units[index].label()} would both use $variable: rename one of the processes",
+            }
+        }
+        seen.insert(variable, units[index].label())
+    }
+}
+
+priv fn check_pin_names(plan: Plan, order: Vec<u64>, env: Vec<EnvVar>) -> () fails { ConfigError } {
+    for var in env {
+        if !var.name.starts_with("UNDERMIND_PORT_") || var.value.is_empty() || (order.any { i => variable_of(plan.units[i]) == var.name }) {
+            continue
+        }
+        if (plan.portless.any { name => names_instance_of(var.name, name) }) {
+            fail ConfigError { message: "${var.name} pins a job or the --before process, which take no port" }
+        }
+        if !(plan.names.any { name => names_instance_of(var.name, name) }) {
+            fail ConfigError { message: "${var.name} matches no process in the Procfile" }
+        }
+    }
+}
+
+priv fn names_instance_of(variable: str, name: str) -> bool {
+    let first: str = port_variable(name, 1)
+    if variable == first {
+        return true
+    }
+    if !variable.starts_with("${first}_") {
+        return false
+    }
+    let suffix: str = variable[first.len() + 1..variable.len()].clone()
+    !suffix.starts_with("0") && (std.num.parse_u64(suffix) ?? 0) > 1
+}
+
+priv fn parse_port(text: str) -> Option<u16> {
+    let number: u64 = std.num.parse_u64(text) ?? 0
+    if number >= 1 && number <= 65535 { .Some(number.to_u16()) } else { .None }
+}
+
+priv fn read_pins(units: Vec<Unit>, order: Vec<u64>, env: Vec<EnvVar>) -> Vec<Slot> needs { PortProbe } fails { ConfigError } {
+    let slots: Vec<Slot> = []
+    let holders: Map<u16, str> = Map.new()
+    for index in order {
+        let variable: str = variable_of(units[index])
+        let label: str = units[index].label()
+        let text: str = env_value(env, variable) ?? ""
+        let pin: Option<u16> = if text.is_empty() { .None } else { .Some(read_pin(variable, label, text)?) }
+        if pin is .Some(port) {
+            if holders.lookup(port) is .Some(other) {
+                fail ConfigError { message: "port $port is pinned twice, by $other and $label" }
+            }
+            match PortProbe.probe(port) {
+                .Free => {},
+                .Taken => fail ConfigError { message: "$variable pins $label to port $port, which is already in use" },
+                .Denied => fail ConfigError { message: "$variable pins $label to port $port: permission denied" },
+            }
+            holders.insert(port, label)
+        }
+        slots.push(Slot { unit: index, pin })
+    }
+    slots
+}
+
+priv fn read_pin(variable: str, label: str, text: str) -> u16 fails { ConfigError } {
+    let .Some(port) = parse_port(text) else {
+        fail ConfigError { message: "$variable, the pin of $label, is '$text', not a port number" }
+    }
+    port
+}
+
+priv fn platform_port(env: Vec<EnvVar>) -> Option<u16> fails { ConfigError } {
+    let text: str = env_value(env, "PORT") ?? ""
+    if text.is_empty() {
+        return .None
+    }
+    let .Some(port) = parse_port(text) else {
+        fail ConfigError { message: "PORT is '$text', not a port number" }
+    }
+    .Some(port)
+}
+
+priv fn check_platform_port(units: Vec<Unit>, slots: Vec<Slot>, port: u16) -> () needs { PortProbe } fails { ConfigError } {
+    if slots.is_empty() || slots[0].pin is .Some(_) {
+        return
+    }
+    let first: str = units[slots[0].unit].label()
+    for slot in slots {
+        if slot.pin is .Some(pinned) && pinned == port {
+            fail ConfigError {
+                message: "the platform's PORT $port is pinned to ${units[slot.unit].label()}, so $first would get no traffic",
+            }
+        }
+    }
+    match PortProbe.probe(port) {
+        .Free => {},
+        .Taken => fail ConfigError { message: "the platform's PORT $port is already in use, so $first would get no traffic" },
+        .Denied => fail ConfigError { message: "the platform's PORT $port: permission denied, so $first would get no traffic" },
+    }
+}
+
+priv fn choose_ports(mut units: Vec<Unit>, slots: Vec<Slot>, start: u64) -> () needs { PortProbe } fails { ConfigError } {
+    let claimed: Set<u16> = pinned_ports(slots)
+    let shared: u64 = start
+    for process in by_process(units, slots) {
+        shared = choose_for_process(mut units, process, shared, mut claimed)?
+    }
+}
+
+priv fn pinned_ports(slots: Vec<Slot>) -> Set<u16> {
+    let pinned: Set<u16> = Set.new()
+    for slot in slots {
+        if slot.pin is .Some(port) {
+            let _ = pinned.insert(port)
+        }
+    }
+    pinned
+}
+
+priv fn by_process(units: Vec<Unit>, slots: Vec<Slot>) -> Vec<Vec<Slot>> {
+    let processes: Vec<Vec<Slot>> = []
+    let name: str = ""
+    for slot in slots {
+        if units[slot.unit].name != name {
+            name = units[slot.unit].name.clone()
+            processes.push([])
+        }
+        processes[processes.len() - 1].push(slot)
+    }
+    processes
+}
+
+priv fn choose_for_process(mut units: Vec<Unit>, process: Vec<Slot>, shared: u64, mut claimed: Set<u16>) -> u64 needs { PortProbe } fails { ConfigError } {
+    let next_shared: u64 = shared
+    let after_pin: Option<u64> = .None
+    for slot in process {
+        let port: u16 = if slot.pin is .Some(pinned) {
+            after_pin = .Some(pinned.to_u64() + 1)
+            pinned
+        } else if after_pin is .Some(from) {
+            let found: u16 = claim_free(from, mut claimed, units[slot.unit])?
+            after_pin = .Some(found.to_u64() + 1)
+            found
+        } else {
+            let found: u16 = claim_free(next_shared, mut claimed, units[slot.unit])?
+            next_shared = found.to_u64() + 1
+            found
+        }
+        units[slot.unit].port = .Some(port)
+    }
+    next_shared
+}
+
+priv fn claim_free(from: u64, mut claimed: Set<u16>, unit: Unit) -> u16 needs { PortProbe } fails { ConfigError } {
+    let port: u16 = next_free(from, claimed, unit)?
+    let _ = claimed.insert(port)
+    port
+}
+
+priv fn next_free(from: u64, claimed: Set<u16>, unit: Unit) -> u16 needs { PortProbe } fails { ConfigError } {
+    for candidate in from..=65535 {
+        let port: u16 = candidate.to_u16()
+        if !claimed.contains(port) && PortProbe.probe(port) is .Free {
+            return port
+        }
+    }
+    fail ConfigError { message: "no free port up to 65535 is left for ${unit.label()}" }
+}

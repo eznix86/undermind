@@ -1,0 +1,102 @@
+namespace undermind
+
+priv const STATUS_LINE: str = "{\"v\":1,\"cmd\":\"status\"}\n"
+
+priv fn listening() -> Server { Server.new(.Some(FAKE_LISTENER)) }
+
+priv fn one_pass(mut s: Server, now_ms: u64) -> Vec<Asked> needs { Platform } {
+    let watches: Vec<Watch> = []
+    s.watch(mut watches)
+    Platform.wait_ready(mut watches, 0)
+    let ready: Set<i32> = Set.new()
+    for watch in watches {
+        if watch.ready { let _ = ready.insert(watch.fd) }
+    }
+    let asked = s.receive(ready, now_ms)
+    s.flush(now_ms)
+    asked
+}
+
+priv fn passes(mut s: Server, now_ms: u64) -> Vec<Asked> needs { Platform } {
+    let asked = one_pass(mut s, now_ms)
+    asked.append_move(one_pass(mut s, now_ms))
+    asked
+}
+
+test "a stuck client is dropped after 2 seconds and does not delay others" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let server = listening()
+        let stuck = Fake.call_in("{\"v\":1")
+        let prompt = Fake.call_in(STATUS_LINE)
+        let asked = passes(mut server, 0)
+        assert [a.request.clone() for a in asked] == [ControlRequest.Status]
+        server.answer(asked[0].ticket, .Done, 0)
+        server.flush(0)
+        assert Fake.written(prompt) == "{\"v\":1,\"ok\":true}\n"
+        server.flush(1999)
+        assert !Fake.calls().contains("close $stuck")
+        server.flush(2000)
+        assert Fake.calls().contains("close $stuck")
+    }
+}
+
+test "a client that does not take its reply is dropped after 2 seconds" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let server = listening()
+        let client = Fake.call_in(STATUS_LINE)
+        Fake.block(client)
+        let asked = passes(mut server, 0)
+        server.answer(asked[0].ticket, .Done, 100)
+        server.flush(2099)
+        assert server.is_answering()
+        server.flush(2100)
+        assert !server.is_answering()
+        assert Fake.calls().contains("close $client")
+    }
+}
+
+test "a waiting client has no deadline and is not watched" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let server = listening()
+        let client = Fake.call_in(STATUS_LINE)
+        let asked = passes(mut server, 0)
+        server.flush(60_000)
+        let watches: Vec<Watch> = []
+        server.watch(mut watches)
+        assert [w.fd for w in watches] == [FAKE_LISTENER]
+        server.answer(asked[0].ticket, .Done, 60_000)
+        server.flush(60_000)
+        assert Fake.written(client) == "{\"v\":1,\"ok\":true}\n"
+    }
+}
+
+test "a malformed or too long request is refused" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let server = listening()
+        let garbled = Fake.call_in("status please\n")
+        let endless = Fake.call_in("a".repeat(5000))
+        assert passes(mut server, 0).is_empty()
+        assert Fake.written(garbled).contains("not a valid JSON request line")
+        assert Fake.written(endless).contains("longer than 4 KiB")
+    }
+}
+
+test "at most 16 clients are served at once" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let server = listening()
+        for _ in 0..20 { let _ = Fake.call_in("") }
+        let _ = one_pass(mut server, 0)
+        assert server.clients.len() == 16
+        let watches: Vec<Watch> = []
+        server.watch(mut watches)
+        assert !(watches.any { w => w.fd == FAKE_LISTENER })
+    }
+}
+
+test "the socket is removed while its listener is still open" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let server = listening()
+        server.stop_listening("/fake.sock")
+        assert Fake.calls() == ["unlink /fake.sock", "close $FAKE_LISTENER"]
+    }
+}

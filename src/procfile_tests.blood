@@ -1,0 +1,59 @@
+namespace undermind
+
+priv fn procfile_error(text: str) -> str {
+    try {
+        let entries = parse_procfile(text)?
+        "parsed ${entries.len()} entries"
+    } catch { ConfigError { message } => message }
+}
+
+test "entries keep file order and line numbers, with release among them" {
+    let entries = parse_procfile("worker: ./worker\n\n# jobs\nrelease: ./migrate\nweb: ./server")?
+    assert entries == [
+        Entry { name: "worker", command: "./worker", line: 1 },
+        Entry { name: "release", command: "./migrate", line: 4 },
+        Entry { name: "web", command: "./server", line: 5 },
+    ]
+}
+
+test "a line splits at the first colon and blanks around the command are dropped" {
+    let entries = parse_procfile("web:  \t./server --bind 0.0.0.0:80  \nA-b_9:x\n")?
+    assert entries[0].command == "./server --bind 0.0.0.0:80"
+    assert entries[1].name == "A-b_9"
+    assert entries[1].command == "x"
+}
+
+test "CRLF endings and blank lines of spaces are accepted" {
+    let entries = parse_procfile("web: a\r\n  \r\nworker: b\r\n")?
+    assert entries.len() == 2
+    assert entries[0].command == "a"
+    assert entries[1].command == "b"
+    assert entries[1].line == 3
+}
+
+test "a line without a colon is reported with its line number" {
+    assert procfile_error("web: a\nworker ./b\n") == "Procfile line 2: expected \"name: command\""
+}
+
+test "a name may hold only letters, digits, underscore and dash" {
+    assert procfile_error("we b: a") == "Procfile line 1: bad name \"we b\"; use only letters, digits, _ and -"
+    assert procfile_error(": a").starts_with("Procfile line 1: bad name \"\"")
+    assert procfile_error(" web: a").starts_with("Procfile line 1: bad name \" web\"")
+    assert procfile_error("web : a").starts_with("Procfile line 1: bad name \"web \"")
+    assert procfile_error("  # note: a").starts_with("Procfile line 1: bad name")
+    assert procfile_error("wéb: a").starts_with("Procfile line 1: bad name")
+}
+
+test "a name without a command is an error" {
+    assert procfile_error("web: a\nworker:   \n") == "Procfile line 2: \"worker\" has no command"
+}
+
+test "a repeated name is reported with both lines" {
+    assert procfile_error("web: a\n# x\nweb: b\n") == "Procfile line 3: duplicate name \"web\", first defined on line 1"
+}
+
+test "a file with no entry is an error" {
+    let empty = "Procfile line 1: the file has no process; add a line such as \"web: ./server\""
+    assert procfile_error("") == empty
+    assert procfile_error("\n# only a comment\r\n   \n") == empty
+}

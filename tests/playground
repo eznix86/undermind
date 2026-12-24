@@ -1,0 +1,80 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+UNDERMIND=${UNDERMIND_MACOS:-$ROOT/dist/undermind-macos-arm64}
+[[ $UNDERMIND == /* ]] || UNDERMIND=$PWD/$UNDERMIND
+[[ -x $UNDERMIND ]] || { echo "no binary at $UNDERMIND, run scripts/build macos-arm64" >&2; exit 2; }
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/um-play.XXXXXX")
+PID=0
+cd "$ROOT/examples/playground"
+
+cleanup() {
+  ((PID == 0)) || kill -TERM "$PID" 2>/dev/null || true
+  wait
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+fail() { echo "FAIL $*" >&2; cat "$WORK/log" >&2; exit 1; }
+um() { "$UNDERMIND" "$@" --socket "$WORK/s"; }
+
+start() {
+  "$UNDERMIND" start --socket "$WORK/s" "$@" >"$WORK/log" 2>&1 &
+  PID=$!
+}
+
+expect() {
+  local end=$((SECONDS + 10))
+  until grep -Eq -- "$1" "$WORK/log"; do
+    ((SECONDS < end)) || fail "no log line matches: $1"
+    sleep 0.1
+  done
+}
+
+ends_with() {
+  local status=0
+  wait "$PID" || status=$?
+  PID=0
+  [[ $status == "$1" ]] || fail "expected exit $1, got $status"
+}
+
+stop() { kill -TERM "$PID"; ends_with "$1"; }
+
+start --before migrate --scale web=2 --cron "cleanup=0 3 * * *"
+expect '^web\.2 +\| listening'
+expect '^worker\.1 +\| task 1 done'
+um status >/dev/null || fail "status is not healthy"
+port=$(sed -nE 's/^web\.2 .*localhost:([0-9]+)$/\1/p' "$WORK/log")
+reply=$(perl -MIO::Socket::INET -e '
+  my $web = IO::Socket::INET->new("127.0.0.1:$ARGV[0]") or die "connect: $!\n";
+  print $web "GET /hi HTTP/1.0\r\n\r\n";
+  print <$web>' "$port")
+[[ $reply == *"hello from web.2"* ]] || fail "unexpected reply: $reply"
+um run cleanup
+expect '^cleanup +\| cleaning done'
+stop 0
+[[ $(grep -c 'web finished cleanly' "$WORK/log") == 2 ]] || fail "a web instance did not finish cleanly"
+echo "ok   healthy app"
+
+start -f Procfile.trouble --only worker,crash
+ends_with 3
+echo "ok   crash"
+
+start -f Procfile.trouble --only slow
+expect 'slow is up'
+stop 0
+grep -q 'slow finished cleanly' "$WORK/log" || fail "slow lost its grace period"
+echo "ok   slow"
+
+start -f Procfile.trouble --only stubborn --grace 1
+expect 'stubborn is up'
+stop 137
+echo "ok   stubborn"
+
+start -f Procfile.trouble --only spam,vars --can-die spam,vars
+ends_with 0
+[[ $(grep -Ec '^spam\.1 +\| line [0-9]+$' "$WORK/log") == 1000 ]] || fail "spam lost lines"
+grep -Eq '^vars\.1 +\| UNDERMIND_PROCESS=vars$' "$WORK/log" || fail "vars shows no UNDERMIND_PROCESS"
+echo "ok   spam and vars"

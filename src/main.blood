@@ -1,0 +1,208 @@
+namespace undermind
+
+priv const EXIT_FAILED: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+
+pub struct Prepared {
+    pub plan: Plan
+    pub zone: time.TimeZone
+    pub shell: bool
+}
+
+layer PortProbe.OfPlatform: PortProbe needs { Platform } {
+    fn probe(port: u16) -> Probe { Platform.probe_port(port) }
+}
+
+pub fn prepare(options: Options) -> Prepared needs { Platform, std.sys.Fs } fails { ConfigError } {
+    let text: str = read_procfile(options.procfile)?
+    let entries = parse_procfile(text)?
+    let rules = parse_cron_rules(options.cron)?
+    let zone: time.TimeZone = if rules.is_empty() {
+        time.TimeZone.utc()
+    } else {
+        load_zone(options.cron_tz.clone() ?? "UTC")?
+    }
+    let plan = make_plan(entries, options, move rules)?
+    let shell = use_shell(options.shell)?
+    if !shell { check_commands(plan, entries)? }
+    Prepared { plan, zone, shell }
+}
+
+priv fn read_procfile(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "cannot read the Procfile '$path'; point -f at it" },
+        std.Malformed { .. } => fail ConfigError { message: "the Procfile '$path' is not valid UTF-8" },
+    }
+}
+
+priv fn use_shell(mode: ShellMode) -> bool needs { Platform } fails { ConfigError } {
+    match mode {
+        .Auto => Platform.has_shell(),
+        .None => false,
+        .Sh => {
+            if !Platform.has_shell() {
+                fail ConfigError { message: "--shell sh needs /bin/sh, which is missing; use --shell none" }
+            }
+            true
+        },
+    }
+}
+
+priv fn check_commands(plan: Plan, entries: Vec<Entry>) fails { ConfigError } {
+    for unit in plan.units {
+        try { check_direct(unit.command)? } catch {
+            ConfigError { message } => fail ConfigError {
+                message: "Procfile line ${line_of(entries, unit.name)} (${unit.name}): $message",
+            },
+        }
+    }
+}
+
+priv fn line_of(entries: Vec<Entry>, name: str) -> u64 {
+    for entry in entries {
+        if entry.name == name { return entry.line }
+    }
+    0
+}
+
+priv fn settings_of(options: Options, jobs: u64) -> Settings {
+    let timeout: Option<u64> = if options.cron_timeout_secs is .Some(secs) {
+        .Some(secs.saturating_mul(1000))
+    } else {
+        .None
+    }
+    Settings {
+        grace_ms: options.grace_secs.saturating_mul(1000),
+        job_timeout_ms: timeout,
+        cron_active: !options.no_cron && jobs > 0,
+    }
+}
+
+priv fn timetable_of(options: Options, plan: Plan, move zone: time.TimeZone, now_ns: i64) -> Timetable {
+    let scheduled: Vec<ScheduledJob> = if options.no_cron { [] } else { plan.jobs.clone() }
+    Timetable.new(move scheduled, move zone, now_ns)
+}
+
+priv fn complain(format: LogFormat, message: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let line: Vec<u8> = []
+    write_line(format, own_source(), 0, std.sys.Clock.wall().ns, std.bytes.of_str(message).view_of(), mut line)
+    std.sys.Stdio.eprintln(std.text.from_utf8_lossy(line.view_of()[..line.len() - 1]))
+}
+
+priv fn check_config(options: Options) -> u8 needs { Platform, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let prepared: Prepared = try { prepare(options)? } catch {
+        ConfigError { message } => {
+            complain(options.log, message)
+            return EXIT_USAGE
+        },
+    }
+    let now = std.sys.Clock.wall().ns
+    let report = "OK\n"
+    for job in prepared.plan.jobs {
+        let at: str = if next_run(job.rule, prepared.zone, now) is .Some(at) {
+            local_time(at, prepared.zone)
+        } else {
+            "never"
+        }
+        report.push("${job.rule.name}: next run $at\n")
+    }
+    print_out(report)
+    0
+}
+
+priv fn start(options: Options, env: Vec<EnvVar>) -> u8 needs { Platform, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let format = options.log
+    let prepared: Prepared = try { prepare(options)? } catch {
+        ConfigError { message } => {
+            complain(format, message)
+            return EXIT_USAGE
+        },
+    }
+    let watched: Vec<std.sys.Signal> = [.Term, .Int, .Quit, .Hup, .Usr1, .Usr2]
+    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open(watched)? } catch {
+        std.sys.IoError { .. } => {
+            complain(format, "cannot watch for signals")
+            return EXIT_FAILED
+        },
+    }
+    let code = supervise(options, env, move prepared, watcher)
+    try { std.sys.Signals.close(move watcher)? } catch {
+        std.sys.IoError { .. } => complain(format, "cannot stop watching for signals"),
+    }
+    code
+}
+
+priv fn supervise(options: Options, env: Vec<EnvVar>, move prepared: Prepared, watcher: view std.sys.SignalWatcher) -> u8 needs { Platform, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let format = options.log
+    let Prepared { plan, zone, shell } = move prepared
+    try {
+        provide { PortProbe.OfPlatform } {
+            assign_ports(mut plan, env, options.no_port)?
+        }
+    } catch {
+        ConfigError { message } => {
+            complain(format, message)
+            return EXIT_FAILED
+        },
+    }
+    let warnings: Vec<str> = []
+    let listener: Option<i32> = try { .Some(Platform.listen(options.socket)?) } catch {
+        std.os.Errno { code } => {
+            let why: str = std.os.Errno { code }.message()
+            warnings.push("cannot open the control socket ${options.socket}: $why; status, restart and run will not work")
+            .None
+        },
+    }
+    if std.os.linux() && !Platform.is_pid_one() {
+        warnings.push("not running as PID 1, so orphaned processes cannot be reaped")
+    }
+    let settings = settings_of(options, plan.jobs.len())
+    let timetable = timetable_of(options, plan, move zone, std.sys.Clock.wall().ns)
+    let engine = Engine.new(Setup {
+        plan,
+        settings,
+        launcher: Launcher { shell, env: env.clone(), no_port: options.no_port },
+        timetable,
+        format,
+        listener,
+        socket: options.socket.clone(),
+    })
+    for warning in warnings { engine.say(warning) }
+    engine.run(watcher)
+}
+
+pub fn run_command(args: Vec<str>, env: Vec<EnvVar>) -> u8 needs { Platform, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let request: Request = try { parse_request(args, env)? } catch {
+        ParseStop.Help { text } => {
+            print_out(text)
+            return 0
+        },
+        ParseStop.Bad { error } => {
+            complain(.Text, error.message)
+            return EXIT_USAGE
+        },
+    }
+    match request {
+        .Start { options } => start(options, env),
+        .Check { options } => check_config(options),
+        .Status { socket } => run_client(socket, .Status),
+        .Restart { socket, target } => run_client(socket, .Restart { target: target.clone() }),
+        .Run { socket, job } => run_client(socket, .Run { target: job.clone() }),
+    }
+}
+
+priv fn environment() -> Vec<EnvVar> needs { std.sys.Env } {
+    [
+        EnvVar {
+            name: std.text.from_utf8_lossy(entry.key.view_of()),
+            value: std.text.from_utf8_lossy(entry.value.view_of()),
+        }
+        for entry in std.sys.Env.vars_bytes()
+    ]
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, PosixCalls, Platform.Posix } {
+        run_command(std.os.args(), environment())
+    }
+}

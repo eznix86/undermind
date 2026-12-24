@@ -1,0 +1,4 @@
+migrate: ./mock migrate
+web: ./mock web
+worker: ./mock worker
+cleanup: ./mock cleanup

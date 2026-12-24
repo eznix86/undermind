@@ -1,0 +1,297 @@
+namespace undermind
+
+priv const PASS_MS: u64 = 50
+priv const DRAIN_MS: u64 = 500
+priv const NS_PER_MILLI: u64 = 1_000_000
+
+pub struct Launcher {
+    pub shell: bool
+    pub env: Vec<EnvVar>
+    pub no_port: bool
+}
+
+priv struct Pipe {
+    fd: i32
+    source: LogSource
+    splitter: LineSplitter = LineSplitter.new()
+    open: bool = true
+}
+
+pub struct Engine {
+    priv supervisor: Supervisor
+    priv plan: Plan
+    priv launcher: Launcher
+    priv timetable: Timetable
+    priv server: Server
+    priv console: Console
+    priv socket: str
+    priv pipes: Vec<Pipe> = []
+    priv code: Option<u8> = .None
+}
+
+pub struct Setup {
+    pub plan: Plan
+    pub settings: Settings
+    pub launcher: Launcher
+    pub timetable: Timetable
+    pub format: LogFormat
+    pub listener: Option<i32>
+    pub socket: str
+}
+
+pub fn Engine.new(move setup: Setup) -> Engine needs { Platform } {
+    let Setup { plan, settings, launcher, timetable, format, listener, socket } = move setup
+    let console = Console.new(format, [u.label() for u in plan.units])
+    let supervisor = Supervisor.new(plan.units.clone(), settings)
+    Engine { supervisor, plan, launcher, timetable, server: Server.new(listener), console, socket }
+}
+
+pub fn Engine.say(mut e: Engine, message: str) needs { std.sys.Clock } {
+    e.console.say(message)
+}
+
+pub fn Engine.run(mut e: Engine, watcher: view std.sys.SignalWatcher) -> u8 needs { Platform, std.sys.Clock, std.sys.Signals } {
+    e.boot()
+    e.complete(watcher)
+}
+
+pub fn Engine.complete(mut e: Engine, watcher: view std.sys.SignalWatcher) -> u8 needs { Platform, std.sys.Clock, std.sys.Signals } {
+    while e.code is .None { e.turn(watcher) }
+    e.drain()
+    e.code ?? 1
+}
+
+pub fn Engine.boot(mut e: Engine) needs { Platform, std.sys.Clock } {
+    e.dispatch(.Boot)
+}
+
+pub fn Engine.turn(mut e: Engine, watcher: view std.sys.SignalWatcher) needs { Platform, std.sys.Clock, std.sys.Signals } {
+    let signal_fd: Option<i32> = match std.sys.Signals.poll_fd(watcher) {
+        .Some(fd) => .Some(fd.raw_fd()),
+        .None => .None,
+    }
+    let ready = e.wait(signal_fd, e.pause_ms())
+    while next_signal(watcher) is .Some(signal) {
+        e.settle_groups()
+        e.dispatch(.Signalled { signal })
+    }
+    e.reap()
+    e.settle_groups()
+    e.dispatch(.Tick)
+    e.start_due_jobs()
+    e.serve(ready)
+    e.read_children(ready)
+    e.write_out()
+}
+
+priv fn next_signal(watcher: view std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / NS_PER_MILLI
+}
+
+priv fn Engine.wait(e: Engine, signal_fd: Option<i32>, timeout_ms: u64) -> Set<i32> needs { Platform } {
+    let watches: Vec<Watch> = []
+    if signal_fd is .Some(fd) { watches.push(Watch { fd, write: false, ready: false }) }
+    e.server.watch(mut watches)
+    for pipe in e.pipes {
+        if e.console.has_room(pipe.source.stream) {
+            watches.push(Watch { fd: pipe.fd, write: false, ready: false })
+        }
+    }
+    e.console.watch(mut watches)
+    Platform.wait_ready(mut watches, timeout_ms)
+    let ready: Set<i32> = Set.new()
+    for watch in watches {
+        if watch.ready { let _ = ready.insert(watch.fd) }
+    }
+    ready
+}
+
+priv fn Engine.pause_ms(e: Engine) -> u64 needs { std.sys.Clock } {
+    let pause = PASS_MS
+    if e.supervisor.next_deadline_ms() is .Some(at) {
+        pause = std.num.min(pause, at.saturating_sub(now_ms()))
+    }
+    if !e.supervisor.is_stopping() && e.timetable.wait_ns(std.sys.Clock.wall().ns) is .Some(ns) {
+        pause = std.num.min(pause, (ns + NS_PER_MILLI - 1) / NS_PER_MILLI)
+    }
+    pause
+}
+
+priv fn Engine.dispatch(mut e: Engine, move event: Event) needs { Platform, std.sys.Clock } {
+    let actions = step(mut e.supervisor, move event, now_ms())
+    loop (i: u64 = 0) {
+        if i >= actions.len() { break }
+        let more = e.perform(actions[i])
+        actions.append_move(move more)
+        continue(i + 1)
+    }
+}
+
+priv fn Engine.perform(mut e: Engine, action: Action) -> Vec<Action> needs { Platform, std.sys.Clock } {
+    match action {
+        .Spawn { unit } => if e.supervisor.is_spawning(unit) { return e.spawn(unit) },
+        .SignalGroup { pid, signal } => Platform.signal_group(pid, signal),
+        .Log { message } => e.console.say(message),
+        .Reply { ticket, error } => {
+            let reply: ControlReply = match error {
+                .Some(error) => .Refused { error: error.clone() },
+                .None => .Done,
+            }
+            e.server.answer(ticket, reply, now_ms())
+        },
+        .Finish { code } => e.code = .Some(code),
+    }
+    []
+}
+
+priv fn Engine.spawn(mut e: Engine, unit: u64) -> Vec<Action> needs { Platform, std.sys.Clock } {
+    let event: Event = match e.launcher.start(e.plan, unit) {
+        .Ok(child) => {
+            e.adopt(unit, child)
+            .Spawned { unit, pid: child.pid }
+        },
+        .Err(reason) => .SpawnFailed { unit, reason: reason.clone() },
+    }
+    step(mut e.supervisor, move event, now_ms())
+}
+
+priv fn Engine.adopt(mut e: Engine, unit: u64, child: Child) needs { std.sys.Clock } {
+    let started = e.plan.units[unit].label()
+    let port: str = if e.plan.units[unit].port is .Some(port) { ", port $port" } else { "" }
+    e.console.say("$started started, pid ${child.pid}$port")
+    e.pipes.push(Pipe { fd: child.stdout, source: source_of(e.plan.units[unit], .Stdout) })
+    e.pipes.push(Pipe { fd: child.stderr, source: source_of(e.plan.units[unit], .Stderr) })
+}
+
+priv fn source_of(unit: Unit, stream: Stream) -> LogSource {
+    LogSource { process: unit.name.clone(), instance: unit.instance, stream, label: unit.label() }
+}
+
+priv fn Launcher.start(l: Launcher, plan: Plan, unit: u64) -> Result<Child, str> needs { Platform } {
+    let env = child_env(plan, unit, l.env, l.no_port)
+    let command: str = plan.units[unit].command.clone()
+    let launch: Launch = if l.shell {
+        shell_launch(command, env)
+    } else {
+        try { direct_launch(command, env)? } catch {
+            ConfigError { message } => return .Err(message.clone()),
+        }
+    }
+    try {
+        .Ok(Platform.spawn(launch.program, launch.argv, launch.env)?)
+    } catch {
+        std.os.Errno { code } => .Err("cannot run ${launch.program}: ${std.os.Errno { code }.message()}"),
+    }
+}
+
+/// The kernel does not reuse a pid while a process group with that id exists.
+priv fn Engine.reap(mut e: Engine) needs { Platform, std.sys.Clock } {
+    while Platform.next_exit() is .Some(seen) {
+        let (pid, exit) = seen
+        let managed = e.supervisor.unit_of(pid).is_some()
+        if managed && !e.supervisor.awaits_group(pid) { Platform.signal_group(pid, SIGKILL) }
+        Platform.reap(pid)
+        if managed { e.dispatch(.Exited { pid, exit }) }
+    }
+}
+
+priv fn Engine.settle_groups(mut e: Engine) needs { Platform, std.sys.Clock } {
+    for pid in e.supervisor.lingering_groups() {
+        if !Platform.group_alive(pid) { e.dispatch(.GroupEmptied { pid }) }
+    }
+}
+
+priv fn Engine.start_due_jobs(mut e: Engine) needs { Platform, std.sys.Clock } {
+    if e.supervisor.is_stopping() { return }
+    for unit in e.timetable.due(std.sys.Clock.wall().ns) { e.dispatch(.JobDue { unit }) }
+}
+
+priv fn Engine.serve(mut e: Engine, ready: Set<i32>) needs { Platform, std.sys.Clock } {
+    for asked in e.server.receive(ready, now_ms()) {
+        e.handle(asked)
+    }
+}
+
+priv fn Engine.handle(mut e: Engine, asked: Asked) needs { Platform, std.sys.Clock } {
+    let ticket = asked.ticket
+    match asked.request {
+        .Status => e.server.answer(ticket, .Report { report: e.report() }, now_ms()),
+        .Restart { target } => {
+            let units = e.targets(target)
+            if units.is_empty() {
+                e.refuse_unknown(ticket, target)
+            } else {
+                e.dispatch(.RestartAsked { ticket, units: move units })
+            }
+        },
+        .Run { target } => {
+            let units = e.targets(target)
+            if units.is_empty() {
+                e.refuse_unknown(ticket, target)
+            } else {
+                e.dispatch(.RunAsked { ticket, unit: units[0] })
+            }
+        },
+    }
+}
+
+priv fn Engine.refuse_unknown(mut e: Engine, ticket: u64, target: str) needs { std.sys.Clock } {
+    e.server.answer(ticket, .Refused { error: "there is no process named '$target'" }, now_ms())
+}
+
+priv fn Engine.targets(e: Engine, target: str) -> Vec<u64> {
+    [i for i in 0..e.plan.units.len() if e.plan.units[i].name == target || e.plan.units[i].label() == target]
+}
+
+priv fn Engine.read_children(mut e: Engine, ready: Set<i32>) needs { Platform, std.sys.Clock } {
+    for pipe in mut e.pipes {
+        if !ready.contains(pipe.fd) || !e.console.has_room(pipe.source.stream) { continue }
+        let bytes: Vec<u8> = []
+        let lines: Vec<Vec<u8>> = []
+        match Platform.read(pipe.fd, mut bytes) {
+            .Data { .. } => pipe.splitter.feed(bytes.view_of(), mut lines),
+            .Empty => {},
+            .Closed => {
+                pipe.splitter.finish(mut lines)
+                Platform.close(pipe.fd)
+                pipe.open = false
+            },
+        }
+        e.console.print(pipe.source, lines)
+    }
+    e.pipes.retain { pipe => pipe.open }
+}
+
+priv fn Engine.write_out(mut e: Engine) needs { Platform, std.sys.Clock } {
+    e.console.flush()
+    e.server.flush(now_ms())
+}
+
+priv fn Engine.drain(mut e: Engine) needs { Platform, std.sys.Clock } {
+    e.server.stop_listening(e.socket)
+    let until = now_ms() + DRAIN_MS
+    while !(e.pipes.is_empty() && e.console.is_drained() && !e.server.is_answering()) {
+        let left = until.saturating_sub(now_ms())
+        if left == 0 { break }
+        let ready = e.wait(.None, std.num.min(left, PASS_MS))
+        e.read_children(ready)
+        e.write_out()
+    }
+    e.abandon_pipes()
+    e.server.close()
+}
+
+priv fn Engine.abandon_pipes(mut e: Engine) needs { Platform, std.sys.Clock } {
+    for pipe in mut e.pipes {
+        let lines: Vec<Vec<u8>> = []
+        pipe.splitter.finish(mut lines)
+        e.console.print(pipe.source, lines)
+        Platform.close(pipe.fd)
+    }
+    e.pipes.clear()
+    e.console.flush()
+}

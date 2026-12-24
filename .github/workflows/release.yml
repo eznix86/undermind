@@ -1,0 +1,78 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-15
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Blood
+        if: runner.os == 'macOS'
+        run: |
+          version=$(sed -n 's/^ARG BLOOD_VERSION=//p' docker/builder.Dockerfile)
+          curl -fsSLo "$RUNNER_TEMP/blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - run: scripts/build ${{ matrix.target }}
+        env:
+          BLOOD_CPU: generic
+      - uses: actions/upload-artifact@v7
+        with:
+          name: undermind-${{ matrix.target }}
+          path: dist/undermind-${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: undermind-*
+          merge-multiple: true
+      - name: Create the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum undermind-* >SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag undermind-* SHA256SUMS
+
+  verify:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Install with one line and check a Procfile
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://raw.githubusercontent.com/eznix86/undermind/main/install.sh |
+            INSTALL_PATH="$RUNNER_TEMP/bin" UNDERMIND_VERSION="$GITHUB_REF_NAME" sh
+          echo 'web: sleep 60' >Procfile
+          bin/undermind check

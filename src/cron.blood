@@ -1,0 +1,219 @@
+namespace undermind
+
+priv const NS_PER_SEC: i64 = 1_000_000_000
+priv const LATE_LIMIT_NS: i64 = 60_000_000_000
+priv const MAX_WAIT_NS: i64 = 60_000_000_000
+
+@derive(Eq, Show)
+pub struct CronRule {
+    pub name: str
+    pub schedule: schedule.CronSchedule
+}
+
+@derive(Eq, Show)
+pub struct ScheduledJob {
+    pub unit: u64
+    pub rule: CronRule
+}
+
+@derive(Copy)
+priv struct Span {
+    after: i64
+    until: i64
+}
+
+pub struct Timetable {
+    priv jobs: Vec<ScheduledJob>
+    priv zone: time.TimeZone
+    priv seen_ns: i64
+    priv handled: Vec<Span>
+}
+
+pub fn parse_cron_rule(text: str) -> CronRule fails { ConfigError } {
+    let .Some(equals) = std.bytes.find_byte_opt(text, '=') else {
+        fail ConfigError { message: "--cron takes NAME=SCHEDULE, not '${text}'" }
+    }
+    let name = text[..equals].trim()
+    if name.is_empty() {
+        fail ConfigError { message: "--cron '${text}' has no job name; write NAME=SCHEDULE" }
+    }
+    let schedule = parse_schedule(name, text[equals + 1..].trim())?
+    CronRule { name, schedule }
+}
+
+pub fn parse_cron_rules(texts: Vec<str>) -> Vec<CronRule> fails { ConfigError } {
+    let rules: Vec<CronRule> = []
+    for text in texts {
+        for item in text.split(";") {
+            if !item.trim().is_empty() {
+                rules.push(parse_cron_rule(item.trim())?)
+            }
+        }
+    }
+    rules
+}
+
+priv fn parse_schedule(job: str, expression: str) -> schedule.CronSchedule fails { ConfigError } {
+    if expression == "@reboot" {
+        fail ConfigError {
+            message: "job '${job}': @reboot is not supported; use --before to run something at startup",
+        }
+    }
+    if field_count(expression) == 6 {
+        fail ConfigError {
+            message: "job '${job}': seconds fields are not supported; '${expression}' has six fields, give five",
+        }
+    }
+    try {
+        schedule.CronSchedule.parse(expression)?
+    } catch {
+        schedule.CronError { kind, field, .. } => fail ConfigError {
+            message: "job '${job}': bad ${field_name(field)} in '${expression}': ${reason(kind)}",
+        },
+    }
+}
+
+priv fn field_count(expression: str) -> u64 {
+    let count: u64 = 0
+    for word in expression.replace("\t", " ").split(" ") {
+        if !word.is_empty() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn field_name(field: schedule.CronField) -> str {
+    match field {
+        .Expression => "schedule",
+        .Minute => "minute field",
+        .Hour => "hour field",
+        .DayOfMonth => "day-of-month field",
+        .Month => "month field",
+        .DayOfWeek => "day-of-week field",
+    }
+}
+
+priv fn reason(kind: schedule.CronErrorKind) -> str {
+    match kind {
+        .Empty => "it is empty",
+        .TooLong => "it is too long",
+        .WrongFieldCount => "expected five fields (minute hour day month weekday) or a preset such as @daily",
+        .UnknownPreset => "unknown preset; use @yearly, @monthly, @weekly, @daily or @hourly",
+        .EmptyItem => "a list has an empty item",
+        .InvalidSyntax => "invalid syntax",
+        .OutOfRange => "value out of range",
+        .ReversedRange => "a range runs backwards",
+        .InvalidStep => "a step must be a positive number",
+        .ImpossibleDate => "no calendar date matches",
+    }
+}
+
+pub fn load_zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { ConfigError } {
+    if name == "" || name == "UTC" || name == "Etc/UTC" {
+        return time.TimeZone.utc()
+    }
+    if !time.is_valid_zone_name(name) {
+        fail ConfigError { message: "'${name}' is not a time zone name; use one such as Europe/Paris, or UTC" }
+    }
+    try {
+        let path = "${time.DEFAULT_ZONEINFO_DIR}/${name}"
+        let bytes = std.sys.Fs.read_regular_bounded(path, time.MAX_TZIF_BYTES)?
+        time.TimeZone.parse(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } | time.TzError { .. } => fail ConfigError {
+            message: "cannot load time zone '${name}' from ${time.DEFAULT_ZONEINFO_DIR}; add the zone files (the tzdata package) or use UTC",
+        },
+    }
+}
+
+pub fn next_run(rule: CronRule, zone: time.TimeZone, after_ns: i64) -> Option<i64> {
+    rule.schedule.next_after_with_offset(
+        after_ns,
+        { at_ns => zone.offset_at(std.i64.div_floor(at_ns, NS_PER_SEC)).offset_secs },
+        .ShiftForward,
+        .First,
+    )
+}
+
+pub fn Timetable.new(move jobs: Vec<ScheduledJob>, move zone: time.TimeZone, now_ns: i64) -> Timetable {
+    Timetable { jobs, zone, seen_ns: now_ns, handled: [] }
+}
+
+pub fn Timetable.due(mut t: Timetable, now_ns: i64) -> Vec<u64> {
+    let from = t.horizon(now_ns)
+    let units: Vec<u64> = []
+    for job in t.jobs {
+        if t.next_unhandled(job.rule, from) is .Some(at) {
+            if at <= now_ns {
+                units.push(job.unit)
+            }
+        }
+    }
+    t.mark_handled(from, now_ns)
+    t.seen_ns = now_ns
+    units
+}
+
+pub fn Timetable.next_for(t: Timetable, unit: u64, now_ns: i64) -> Option<i64> {
+    for job in t.jobs {
+        if job.unit == unit { return t.next_unhandled(job.rule, now_ns) }
+    }
+    .None
+}
+
+pub fn Timetable.wait_ns(t: Timetable, now_ns: i64) -> Option<u64> {
+    if t.jobs.is_empty() {
+        return .None
+    }
+    let from = t.horizon(now_ns)
+    let wait = MAX_WAIT_NS
+    for job in t.jobs {
+        if t.next_unhandled(job.rule, from) is .Some(at) {
+            wait = std.num.clamp(at - now_ns, 0, wait)
+        }
+    }
+    .Some(wait.to_u64())
+}
+
+priv fn Timetable.horizon(t: Timetable, now_ns: i64) -> i64 {
+    if now_ns < t.seen_ns { now_ns } else { std.num.max(t.seen_ns, now_ns - LATE_LIMIT_NS - 1) }
+}
+
+priv fn Timetable.next_unhandled(t: Timetable, rule: CronRule, after_ns: i64) -> Option<i64> {
+    let from = after_ns
+    loop {
+        let at = next_run(rule, t.zone, from)?
+        let .Some(index) = t.handled.find_index { span => span.after < at && at <= span.until } else {
+            break .Some(at)
+        }
+        from = t.handled[index].until
+    }
+}
+
+priv fn Timetable.mark_handled(mut t: Timetable, after: i64, until: i64) {
+    if after >= until {
+        return
+    }
+    let merged = Span { after, until }
+    for span in t.handled {
+        if span.until >= after && span.after <= until {
+            merged.after = std.num.min(merged.after, span.after)
+            merged.until = std.num.max(merged.until, span.until)
+        }
+    }
+    t.handled.retain { span => span.until < merged.after || span.after > merged.until }
+    t.handled.push(merged)
+}
+
+priv fn local_time(at_ns: i64, zone: time.TimeZone) -> str {
+    let offset: i64 = zone.offset_at(std.i64.div_floor(at_ns, NS_PER_SEC)).offset_secs.to_i64()
+    let civil = std.time.utc(std.time.Timestamp { ns: at_ns + offset * NS_PER_SEC })
+    let sign: str = if offset < 0 { "-" } else { "+" }
+    let minutes: i64 = (if offset < 0 { 0 - offset } else { offset }) / 60
+    "${std.time.format_civil(civil, "%FT%T")}$sign${two_digits(minutes / 60)}:${two_digits(minutes % 60)}"
+}
+
+priv fn two_digits(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}

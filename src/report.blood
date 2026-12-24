@@ -1,0 +1,49 @@
+namespace undermind
+
+pub fn Engine.report(e: Engine) -> StatusReport needs { std.sys.Clock } {
+    let processes: Vec<ProcessStatus> = []
+    let jobs: Vec<JobStatus> = []
+    for i in 0..e.plan.units.len() {
+        let state = e.supervisor.state(i)
+        match e.plan.units[i].role {
+            .Before => {},
+            .Required | .CanDie => processes.push(ProcessStatus {
+                name: e.plan.units[i].name.clone(),
+                instance: e.plan.units[i].instance,
+                state: state_word(state),
+                pid: pid_of(state),
+                port: e.plan.units[i].port,
+                required: e.plan.units[i].role is .Required,
+            }),
+            .Job => jobs.push(JobStatus {
+                name: e.plan.units[i].name.clone(),
+                state: state_word(state),
+                pid: pid_of(state),
+                next_run: e.next_run_text(i),
+            }),
+        }
+    }
+    StatusReport { healthy: e.supervisor.healthy(), processes, jobs }
+}
+
+priv fn Engine.next_run_text(e: Engine, unit: u64) -> Option<str> needs { std.sys.Clock } {
+    let .Some(at) = e.timetable.next_for(unit, std.sys.Clock.wall().ns) else { return .None }
+    .Some(local_time(at, e.timetable.zone))
+}
+
+priv fn state_word(state: UnitState) -> str {
+    match state {
+        .Waiting => "waiting",
+        .Running { .. } => "running",
+        .Stopping { .. } => "stopping",
+        .Exited { exit: .Code { code } } => "exited $code",
+        .Exited { exit: .Signal { number } } => "killed $number",
+    }
+}
+
+priv fn pid_of(state: UnitState) -> Option<i32> {
+    match state {
+        .Running { pid } | .Stopping { pid } => .Some(pid),
+        .Waiting | .Exited { .. } => .None,
+    }
+}

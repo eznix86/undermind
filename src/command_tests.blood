@@ -1,0 +1,174 @@
+namespace undermind
+
+priv fn sample_env() -> Vec<EnvVar> {
+    [
+        EnvVar { name: "HOME", value: "/home/app" },
+        EnvVar { name: "SPACED", value: "a  b *" },
+        EnvVar { name: "EMPTY", value: "" },
+    ]
+}
+
+priv fn argv_of(command: str) -> Vec<str> fails { ConfigError } {
+    direct_launch(command, sample_env())?.argv
+}
+
+priv fn refusal(command: str) -> str {
+    try {
+        check_direct(command)?
+        "accepted"
+    } catch { ConfigError { message } => message }
+}
+
+priv fn launch_error(command: str) -> str {
+    try {
+        let launch = direct_launch(command, sample_env())?
+        "launched ${launch.program}"
+    } catch { ConfigError { message } => message }
+}
+
+priv fn unsupported_message(syntax: str) -> str {
+    "${syntax} is shell syntax that direct mode does not support; put the command in a script or use --shell sh"
+}
+
+test "shell mode hands the whole command to /bin/sh and leaves the environment alone" {
+    let launch = shell_launch("a | b && c", sample_env())
+    assert launch.program == "/bin/sh"
+    assert launch.argv == ["/bin/sh", "-c", "a | b && c"]
+    assert launch.env == sample_env()
+}
+
+test "words are split at spaces and tabs and the program is the first one" {
+    let launch = direct_launch("  ./server \t --port  80 ", sample_env())?
+    assert launch.program == "./server"
+    assert launch.argv == ["./server", "--port", "80"]
+    assert launch.env == sample_env()
+}
+
+test "quotes keep blanks and shell characters, and join with the text around them" {
+    assert argv_of("x 'a  |;*' \"b\t(c)\" d'e'\"f\"g")? == ["x", "a  |;*", "b\t(c)", "defg"]
+    assert argv_of("x '$$HOME `\\' \"it's\" 'line\nbreak'")? == ["x", "$$HOME `\\", "it's", "line\nbreak"]
+}
+
+test "a backslash outside quotes makes the next character literal" {
+    assert argv_of("x a\\ b \\| \\$$HOME \\\\ \\'q \\~ \\# é\\é")? == ["x", "a b", "|", "$$HOME", "\\", "'q", "~", "#", "éé"]
+}
+
+test "a backslash in double quotes escapes only dollar, backtick, quote and backslash" {
+    assert argv_of("x \"\\$$HOME \\` \\\" \\\\ \\n \\é\"")? == ["x", "$$HOME ` \" \\ \\n \\é"]
+}
+
+test "variables expand with or without braces, inside and outside double quotes" {
+    assert argv_of("x $$HOME/bin \"$${HOME}x\" $$HOME_DIR- $${EMPTY}y")? == ["x", "/home/app/bin", "/home/appx", "-", "y"]
+}
+
+test "an expanded value is never split into words or read as syntax" {
+    assert argv_of("x $$SPACED")? == ["x", "a  b *"]
+}
+
+test "an unquoted word of empty variables disappears but a quoted one stays empty" {
+    assert argv_of("x $$UNSET $${EMPTY}$$UNSET y")? == ["x", "y"]
+    assert argv_of("x \"\" '' \"$$UNSET\" \"\"$$UNSET $$UNSET''")? == ["x", "", "", "", "", ""]
+    assert argv_of("$$UNSET ./run")? == ["./run"]
+}
+
+test "a dollar that starts no name is literal" {
+    assert argv_of("x $$ a$$ \"$$\" $$= $$/ \"cost $$\"")? == ["x", "$$", "a$$", "$$", "$$=", "$$/", "cost $$"]
+}
+
+test "leading assignments replace a variable or add one, and are not arguments" {
+    let launch = direct_launch("HOME=/tmp LOG=debug ./worker LOG=info", sample_env())?
+    assert launch.argv == ["./worker", "LOG=info"]
+    assert launch.env == [
+        EnvVar { name: "HOME", value: "/tmp" },
+        EnvVar { name: "SPACED", value: "a  b *" },
+        EnvVar { name: "EMPTY", value: "" },
+        EnvVar { name: "LOG", value: "debug" },
+    ]
+}
+
+test "an assignment sees earlier assignments but the command words do not" {
+    let launch = direct_launch("A=$$HOME/a B=\"$${A} b\" HOME=$$B x $$HOME $$A", sample_env())?
+    assert launch.argv == ["x", "/home/app"]
+    assert launch.env[0] == EnvVar { name: "HOME", value: "/home/app/a b" }
+}
+
+test "an assignment may be empty, and its value may start with a hash" {
+    let launch = direct_launch("A= B=#1 x", [])?
+    assert launch.env == [EnvVar { name: "A", value: "" }, EnvVar { name: "B", value: "#1" }]
+}
+
+test "a word is an assignment only when an unquoted name comes before the equals sign" {
+    assert argv_of("'A=1' x")? == ["A=1", "x"]
+    assert argv_of("A\\=1 x")? == ["A=1", "x"]
+    assert argv_of("1A=1 x")? == ["1A=1", "x"]
+    assert argv_of("--port=1 x")? == ["--port=1", "x"]
+}
+
+test "hash and tilde are literal in the middle of a word" {
+    assert argv_of("x a#b c~ '~' \"#\"")? == ["x", "a#b", "c~", "~", "#"]
+}
+
+test "unquoted shell syntax is refused and named" {
+    let cases = [
+        ("a | b", "|"), ("a || b", "||"), ("a & b", "&"), ("a && b", "&&"), ("a; b", ";"),
+        ("a <in", "<"), ("a >out", ">"), ("a *.log", "*"), ("a b?", "?"), ("a [x]", "["),
+        ("(a)", "("), ("a )", ")"), ("a `b`", "`"), ("a $$(b)", "$$("), ("a $$((1+1))", "$$(("),
+        ("a ~/x", "~"), ("A=~ a", "~"), ("a # note", "#"), ("a {x,y}", "{"), ("a x}", "}"),
+        ("a\nb", "a newline"), ("a \"`b`\"", "`"), ("a \"$$(b)\"", "$$("),
+        ("a $$1", "$$1"), ("a $$?", "$$?"), ("a \"$$@\"", "$$@"), ("a $$$$", "$$$$"), ("a $$!", "$$!"),
+        ("a $$#", "$$#"), ("a $$*", "$$*"), ("a $$-", "$$-"),
+    ]
+    for (command, syntax) in cases {
+        assert refusal(command) == unsupported_message(syntax)
+    }
+}
+
+test "braces take only a plain name" {
+    let message = "direct mode supports only a plain name in $${...}; put the command in a script or use --shell sh"
+    for command in ["a $${X:-y}", "a $${}", "a $${1}", "a $${X", "a \"$${#X}\""] {
+        assert refusal(command) == message
+    }
+}
+
+test "unfinished quotes and escapes are errors" {
+    assert refusal("a 'b") == "unclosed single quote"
+    assert refusal("a \"b") == "unclosed double quote"
+    assert refusal("a \"b\\\"") == "unclosed double quote"
+    assert refusal("a b\\") == "trailing backslash; nothing follows it to escape"
+}
+
+test "a command without a program is an error" {
+    let message = "the command has no program to run"
+    assert refusal("") == message
+    assert refusal("  \t ") == message
+    assert refusal("A=1 B=2") == message
+    assert launch_error("$$UNSET") == message
+    assert launch_error("\"$$UNSET\" x") == message
+}
+
+test "checking needs no environment, so a program held in a variable passes" {
+    assert refusal("$$SERVER --port $$PORT") == "accepted"
+}
+
+priv fn single_quote(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+priv fn double_quote(word: str) -> str {
+    "\"${word.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$").replace("`", "\\`")}\""
+}
+
+test "any words, quoted either way, come back as the same arguments" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let words = t.vec(5) { t => "${t.ascii(6)}${t.utf8(3)}" }
+        let single = "x"
+        let double = "x"
+        let expected: Vec<str> = ["x"]
+        for word in words {
+            single.push(" ${single_quote(word)}")
+            double.push(" ${double_quote(word)}")
+            expected.push(word.clone())
+        }
+        let from_single = try { argv_of(single)? } catch { ConfigError { .. } => [] }
+        let from_double = try { argv_of(double)? } catch { ConfigError { .. } => [] }
+        from_single == expected && from_double == expected
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "undermind"
+    entry: "undermind.main"
+    deps: [
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi { symbols: ["poll", "access", "chmod", "kill", "fcntl"] }
+}

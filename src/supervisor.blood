@@ -1,0 +1,539 @@
+namespace undermind
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub grace_ms: u64
+    pub job_timeout_ms: Option<u64>
+    pub cron_active: bool
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    Boot,
+    Spawned { unit: u64, pid: i32 },
+    SpawnFailed { unit: u64, reason: str },
+    Exited { pid: i32, exit: Exit },
+    Signalled { signal: std.sys.Signal },
+    JobDue { unit: u64 },
+    Tick,
+    RestartAsked { ticket: u64, units: Vec<u64> },
+    RunAsked { ticket: u64, unit: u64 },
+    GroupEmptied { pid: i32 },
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    Spawn { unit: u64 },
+    SignalGroup { pid: i32, signal: i32 },
+    Log { message: str },
+    Reply { ticket: u64, error: Option<str> },
+    Finish { code: u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnitState {
+    Waiting,
+    Running { pid: i32 },
+    Stopping { pid: i32 },
+    Exited { exit: Exit },
+}
+
+priv const SIGKILL: i32 = 9
+priv const SIGTERM: i32 = 15
+priv const EARLY_EXIT_MS: u64 = 10000
+
+@derive(Copy, Eq, Show)
+priv enum Stop {
+    NotAsked,
+    Asked { kill_at: u64 },
+    Killed,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Life {
+    Idle { last: Option<Exit> },
+    Spawning,
+    Alive { pid: i32, since_ms: u64, stop: Stop },
+    Lingering { pid: i32, since_ms: u64, kill_at: u64, exit: Exit },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Cause {
+    Requested { forced: bool },
+    Failed { code: u8 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Preparing,
+    Up,
+    Stopping { cause: Cause, signalled: bool },
+    Finished,
+}
+
+@derive(Eq, Show)
+priv struct Ticket {
+    id: u64
+    waiting: Vec<u64>
+}
+
+@derive(Eq, Show)
+priv struct Ledger {
+    lives: Vec<Life>
+    phase: Phase
+    tickets: Vec<Ticket>
+}
+
+pub struct Supervisor {
+    priv units: Vec<Unit>
+    priv settings: Settings
+    priv book: Ledger
+}
+
+pub fn Supervisor.new(move units: Vec<Unit>, settings: Settings) -> Supervisor {
+    let lives = [Life.Idle { last: .None } for _ in units]
+    Supervisor { units, settings, book: Ledger { lives, phase: .Up, tickets: [] } }
+}
+
+pub fn step(mut s: Supervisor, move event: Event, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    match move event {
+        .Boot => s.boot(mut out),
+        .Spawned { unit, pid } => s.spawned(unit, pid, now_ms, mut out),
+        .SpawnFailed { unit, reason } => s.spawn_failed(unit, reason, now_ms, mut out),
+        .Exited { pid, exit } => s.exited(pid, exit, now_ms, mut out),
+        .Signalled { signal } => s.signalled(signal, now_ms, mut out),
+        .JobDue { unit } => s.job_due(unit, mut out),
+        .Tick => s.tick(now_ms, mut out),
+        .RestartAsked { ticket, units } => s.restart_asked(ticket, move units, now_ms, mut out),
+        .RunAsked { ticket, unit } => s.run_asked(ticket, unit, mut out),
+        .GroupEmptied { pid } => s.group_emptied(pid, now_ms, mut out),
+    }
+    s.finish_when_done(mut out)
+    out
+}
+
+pub fn Supervisor.state(s: Supervisor, unit: u64) -> UnitState {
+    match s.book.lives[unit] {
+        .Idle { last: .None } | .Spawning => .Waiting,
+        .Idle { last: .Some(exit) } => .Exited { exit },
+        .Alive { pid, stop: .NotAsked, .. } => .Running { pid },
+        .Alive { pid, .. } | .Lingering { pid, .. } => .Stopping { pid },
+    }
+}
+
+pub fn Supervisor.is_spawning(s: Supervisor, unit: u64) -> bool {
+    s.book.lives[unit] is .Spawning
+}
+
+pub fn Supervisor.is_stopping(s: Supervisor) -> bool {
+    s.book.phase is .Stopping { .. } | .Finished
+}
+
+pub fn Supervisor.awaits_group(s: Supervisor, pid: i32) -> bool {
+    for life in s.book.lives {
+        if life is .Alive { pid: live, stop: .Asked { .. }, .. } && live == pid { return true }
+    }
+    false
+}
+
+pub fn Supervisor.lingering_groups(s: Supervisor) -> Vec<i32> {
+    let groups: Vec<i32> = []
+    for life in s.book.lives {
+        if life is .Lingering { pid, .. } { groups.push(pid) }
+    }
+    groups
+}
+
+pub fn Supervisor.healthy(s: Supervisor) -> bool {
+    for i in 0..s.units.len() {
+        if s.units[i].role is .Required && !(s.state(i) is .Running { .. }) { return false }
+    }
+    true
+}
+
+pub fn Supervisor.next_deadline_ms(s: Supervisor) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..s.units.len() {
+        if s.deadline(i) is .Some(at) {
+            next = .Some(std.num.min(at, next ?? at))
+        }
+    }
+    next
+}
+
+priv fn Supervisor.deadline(s: Supervisor, i: u64) -> Option<u64> {
+    match s.book.lives[i] {
+        .Alive { stop: .Asked { kill_at }, .. } | .Lingering { kill_at, .. } => .Some(kill_at),
+        .Alive { since_ms, stop: .NotAsked, .. } => {
+            if !(s.units[i].role is .Job) { return .None }
+            let .Some(limit) = s.settings.job_timeout_ms else { return .None }
+            .Some(since_ms.saturating_add(limit))
+        }
+        _ => .None,
+    }
+}
+
+priv fn Supervisor.boot(mut s: Supervisor, mut out: Vec<Action>) {
+    for i in 0..s.units.len() {
+        if s.units[i].role is .Before {
+            s.book.phase = .Preparing
+            s.spawn(i, mut out)
+            return
+        }
+    }
+    s.launch(mut out)
+}
+
+priv fn Supervisor.launch(mut s: Supervisor, mut out: Vec<Action>) {
+    s.book.phase = .Up
+    for i in 0..s.units.len() {
+        if s.units[i].role is .Required | .CanDie { s.spawn(i, mut out) }
+    }
+}
+
+priv fn Supervisor.spawn(mut s: Supervisor, i: u64, mut out: Vec<Action>) {
+    s.book.lives[i] = .Spawning
+    out.push(.Spawn { unit: i })
+}
+
+priv fn Supervisor.spawned(mut s: Supervisor, unit: u64, pid: i32, now_ms: u64, mut out: Vec<Action>) {
+    if !(s.book.lives.get_cloned(unit) is .Some(.Spawning)) { return }
+    s.book.lives[unit] = .Alive { pid, since_ms: now_ms, stop: .NotAsked }
+    s.answer_spawned(unit, mut out)
+}
+
+priv fn Supervisor.spawn_failed(mut s: Supervisor, unit: u64, reason: str, now_ms: u64, mut out: Vec<Action>) {
+    if !(s.book.lives.get_cloned(unit) is .Some(.Spawning)) { return }
+    s.book.lives[unit] = .Idle { last: .None }
+    let message = "${s.units[unit].label()} failed to start: ${reason}"
+    out.push(.Log { message: message.clone() })
+    s.answer_failed(unit, message, mut out)
+    if !(s.units[unit].role is .Job) {
+        s.shut_down(.Failed { code: 1 }, now_ms, mut out)
+    }
+}
+
+priv fn Supervisor.exited(mut s: Supervisor, pid: i32, exit: Exit, now_ms: u64, mut out: Vec<Action>) {
+    let .Some(i) = s.unit_of(pid) else { return }
+    let .Alive { since_ms, stop, .. } = s.book.lives[i] else { return }
+    if stop is .Asked { kill_at } {
+        s.book.lives[i] = .Lingering { pid, since_ms, kill_at, exit }
+    } else {
+        s.ended(i, exit, since_ms, now_ms, mut out)
+    }
+}
+
+priv fn Supervisor.group_emptied(mut s: Supervisor, pid: i32, now_ms: u64, mut out: Vec<Action>) {
+    for i in 0..s.book.lives.len() {
+        if s.book.lives[i] is .Lingering { pid: group, since_ms, exit, .. } && group == pid {
+            s.ended(i, exit, since_ms, now_ms, mut out)
+            return
+        }
+    }
+}
+
+priv fn Supervisor.ended(mut s: Supervisor, i: u64, exit: Exit, since_ms: u64, now_ms: u64, mut out: Vec<Action>) {
+    s.book.lives[i] = .Idle { last: .Some(exit) }
+    let ended = "${s.units[i].label()} ${describe(exit)}"
+    match s.book.phase {
+        .Stopping { .. } | .Finished => out.push(.Log { message: ended }),
+        .Preparing => s.before_exited(exit, ended, now_ms, mut out),
+        .Up => {
+            if s.is_restarting(i) {
+                out.push(.Log { message: "${ended}, restarting" })
+                s.spawn(i, mut out)
+            } else if s.units[i].role is .Required {
+                let early = now_ms.saturating_sub(since_ms) <= EARLY_EXIT_MS
+                s.required_exited(exit, ended, early, now_ms, mut out)
+            } else {
+                out.push(.Log { message: ended })
+            }
+        }
+    }
+}
+
+priv fn Supervisor.before_exited(mut s: Supervisor, exit: Exit, ended: str, now_ms: u64, mut out: Vec<Action>) {
+    if exit is .Code(0) {
+        out.push(.Log { message: ended.clone() })
+        s.launch(mut out)
+    } else {
+        out.push(.Log { message: "${ended}, shutting down" })
+        s.shut_down(.Failed { code: failure_code(exit) }, now_ms, mut out)
+    }
+}
+
+priv fn Supervisor.required_exited(mut s: Supervisor, exit: Exit, ended: str, early: bool, now_ms: u64, mut out: Vec<Action>) {
+    let hint = if early && exit is .Code(0) {
+        ". If it is meant to finish, use --cron, --before or --can-die"
+    } else {
+        ""
+    }
+    out.push(.Log { message: "${ended}, shutting down${hint}" })
+    s.shut_down(.Failed { code: failure_code(exit) }, now_ms, mut out)
+}
+
+priv fn failure_code(exit: Exit) -> u8 {
+    match exit {
+        .Code(0) => 1,
+        .Code(code) => code,
+        .Signal(number) => 128u8.saturating_add(number),
+    }
+}
+
+priv fn describe(exit: Exit) -> str {
+    match exit {
+        .Code(code) => "exited with code ${code}",
+        .Signal(number) => "was killed by signal ${number}",
+    }
+}
+
+priv fn Supervisor.signalled(mut s: Supervisor, signal: std.sys.Signal, now_ms: u64, mut out: Vec<Action>) {
+    match signal {
+        .Int | .Term | .Quit => s.stop_asked(now_ms, mut out),
+        .Hup | .Usr1 | .Usr2 => s.forward(signal.number(), mut out),
+    }
+}
+
+priv fn Supervisor.stop_asked(mut s: Supervisor, now_ms: u64, mut out: Vec<Action>) {
+    match s.book.phase {
+        .Preparing | .Up => {
+            out.push(.Log { message: "stop requested, shutting down" })
+            let cause: Cause = .Requested { forced: false }
+            s.shut_down(cause, now_ms, mut out)
+            s.book.phase = .Stopping { cause, signalled: true }
+        }
+        .Stopping { cause, signalled: false } => s.book.phase = .Stopping { cause, signalled: true },
+        .Stopping { signalled: true, .. } => {
+            for i in 0..s.units.len() { s.kill(i, now_ms, mut out) }
+        }
+        .Finished => {}
+    }
+}
+
+priv fn Supervisor.forward(s: Supervisor, signal: i32, mut out: Vec<Action>) {
+    for life in s.book.lives {
+        match life {
+            .Alive { pid, .. } | .Lingering { pid, .. } => out.push(.SignalGroup { pid, signal }),
+            .Idle { .. } | .Spawning => {},
+        }
+    }
+}
+
+priv fn Supervisor.shut_down(mut s: Supervisor, cause: Cause, now_ms: u64, mut out: Vec<Action>) {
+    if s.book.phase is .Stopping { .. } | .Finished { return }
+    s.book.phase = .Stopping { cause, signalled: false }
+    for ticket in s.book.tickets {
+        out.push(.Reply { ticket: ticket.id, error: .Some("shutdown began before the process started") })
+    }
+    s.book.tickets.clear()
+    for i in 0..s.units.len() {
+        if s.book.lives[i] is .Spawning { s.book.lives[i] = .Idle { last: .None } }
+        s.terminate(i, now_ms, mut out)
+    }
+}
+
+priv fn Supervisor.terminate(mut s: Supervisor, i: u64, now_ms: u64, mut out: Vec<Action>) {
+    let grace_end = now_ms.saturating_add(s.settings.grace_ms)
+    let (pid, life): (i32, Life) = match s.book.lives[i] {
+        .Alive { pid, since_ms, stop } => {
+            let kill_at = match stop {
+                .NotAsked => grace_end,
+                .Asked { kill_at } => std.num.min(kill_at, grace_end),
+                .Killed => return,
+            }
+            (pid, .Alive { pid, since_ms, stop: .Asked { kill_at } })
+        }
+        .Lingering { pid, since_ms, kill_at, exit } => {
+            (pid, .Lingering { pid, since_ms, kill_at: std.num.min(kill_at, grace_end), exit })
+        }
+        .Idle { .. } | .Spawning => return,
+    }
+    s.book.lives[i] = life
+    out.push(.SignalGroup { pid, signal: SIGTERM })
+}
+
+priv fn Supervisor.kill(mut s: Supervisor, i: u64, now_ms: u64, mut out: Vec<Action>) {
+    match s.book.lives[i] {
+        .Alive { pid, since_ms, stop } => {
+            if stop is .Killed { return }
+            s.book.lives[i] = .Alive { pid, since_ms, stop: .Killed }
+            s.force(pid, mut out)
+        }
+        .Lingering { pid, since_ms, exit, .. } => {
+            s.force(pid, mut out)
+            s.ended(i, exit, since_ms, now_ms, mut out)
+        }
+        .Idle { .. } | .Spawning => {}
+    }
+}
+
+priv fn Supervisor.force(mut s: Supervisor, pid: i32, mut out: Vec<Action>) {
+    out.push(.SignalGroup { pid, signal: SIGKILL })
+    if s.book.phase is .Stopping { cause: .Requested { .. }, signalled } {
+        s.book.phase = .Stopping { cause: .Requested { forced: true }, signalled }
+    }
+}
+
+priv fn Supervisor.tick(mut s: Supervisor, now_ms: u64, mut out: Vec<Action>) {
+    for i in 0..s.units.len() {
+        let .Some(at) = s.deadline(i) else { continue }
+        if at > now_ms { continue }
+        let label = s.units[i].label()
+        if s.book.lives[i] is .Alive { stop: .NotAsked, .. } {
+            out.push(.Log { message: "${label} ran past its time limit, stopping it" })
+            s.terminate(i, now_ms, mut out)
+        } else {
+            out.push(.Log { message: "${label} did not stop in time, killing it" })
+            s.kill(i, now_ms, mut out)
+        }
+    }
+}
+
+priv fn Supervisor.job_due(mut s: Supervisor, unit: u64, mut out: Vec<Action>) {
+    if !s.is_job(unit) { return }
+    let skipped: str = match s.book.phase {
+        .Preparing => "the --before process is still running",
+        .Stopping { .. } | .Finished => "shutting down",
+        .Up => {
+            if s.book.lives[unit] is .Idle { .. } {
+                s.spawn(unit, mut out)
+                return
+            }
+            "it is still running"
+        }
+    }
+    out.push(.Log { message: "${s.units[unit].label()} skipped: ${skipped}" })
+}
+
+priv fn Supervisor.run_asked(mut s: Supervisor, ticket: u64, unit: u64, mut out: Vec<Action>) {
+    if s.run_refusal(unit) is .Some(error) {
+        out.push(.Reply { ticket, error: .Some(error) })
+        return
+    }
+    s.book.tickets.push(Ticket { id: ticket, waiting: [unit] })
+    s.spawn(unit, mut out)
+}
+
+priv fn Supervisor.run_refusal(s: Supervisor, unit: u64) -> Option<str> {
+    match s.book.phase {
+        .Stopping { .. } | .Finished => return .Some("cannot run a job during shutdown"),
+        .Preparing => return .Some("cannot run a job while the --before process is running"),
+        .Up => {}
+    }
+    if unit >= s.units.len() { return .Some("there is no job number ${unit}") }
+    let label = s.units[unit].label()
+    if !s.is_job(unit) { return .Some("${label} is not a job") }
+    if !(s.book.lives[unit] is .Idle { .. }) { return .Some("${label} is already running") }
+    .None
+}
+
+priv fn Supervisor.restart_asked(mut s: Supervisor, ticket: u64, move units: Vec<u64>, now_ms: u64, mut out: Vec<Action>) {
+    if s.restart_refusal(units) is .Some(error) {
+        out.push(.Reply { ticket, error: .Some(error) })
+        return
+    }
+    let waiting: Vec<u64> = []
+    for unit in units {
+        if !waiting.contains(unit) { waiting.push(unit) }
+    }
+    if waiting.is_empty() {
+        out.push(.Reply { ticket, error: .None })
+        return
+    }
+    s.book.tickets.push(Ticket { id: ticket, waiting: waiting.clone() })
+    for unit in waiting {
+        out.push(.Log { message: "restarting ${s.units[unit].label()}" })
+        if s.book.lives[unit] is .Idle { .. } {
+            s.spawn(unit, mut out)
+        } else {
+            s.terminate(unit, now_ms, mut out)
+        }
+    }
+}
+
+priv fn Supervisor.restart_refusal(s: Supervisor, units: Vec<u64>) -> Option<str> {
+    match s.book.phase {
+        .Stopping { .. } | .Finished => return .Some("cannot restart during shutdown"),
+        .Preparing => return .Some("cannot restart while the --before process is running"),
+        .Up => {}
+    }
+    for unit in units {
+        if unit >= s.units.len() { return .Some("there is no process number ${unit}") }
+        let label = s.units[unit].label()
+        match s.units[unit].role {
+            .Before => return .Some("${label} is the --before process and cannot be restarted"),
+            .Job => return .Some("${label} is a job, use `undermind run ${label}`"),
+            .Required | .CanDie => {}
+        }
+        if s.is_restarting(unit) { return .Some("${label} is already restarting") }
+    }
+    .None
+}
+
+priv fn Supervisor.is_restarting(s: Supervisor, unit: u64) -> bool {
+    for ticket in s.book.tickets {
+        if ticket.waiting.contains(unit) { return true }
+    }
+    false
+}
+
+priv fn Supervisor.answer_spawned(mut s: Supervisor, unit: u64, mut out: Vec<Action>) {
+    for i in 0..s.book.tickets.len() {
+        if !s.book.tickets[i].waiting.contains(unit) { continue }
+        s.book.tickets[i].waiting = [u for u in s.book.tickets[i].waiting if u != unit]
+        if s.book.tickets[i].waiting.is_empty() {
+            out.push(.Reply { ticket: s.book.tickets[i].id, error: .None })
+        }
+    }
+    s.book.tickets.retain { t => !t.waiting.is_empty() }
+}
+
+priv fn Supervisor.answer_failed(mut s: Supervisor, unit: u64, error: str, mut out: Vec<Action>) {
+    for ticket in s.book.tickets {
+        if ticket.waiting.contains(unit) {
+            out.push(.Reply { ticket: ticket.id, error: .Some(error.clone()) })
+        }
+    }
+    s.book.tickets.retain { t => !t.waiting.contains(unit) }
+}
+
+priv fn Supervisor.is_job(s: Supervisor, unit: u64) -> bool {
+    unit < s.units.len() && s.units[unit].role is .Job
+}
+
+pub fn Supervisor.unit_of(s: Supervisor, pid: i32) -> Option<u64> {
+    for i in 0..s.book.lives.len() {
+        if s.book.lives[i] is .Alive { pid: live, .. } && live == pid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Supervisor.all_idle(s: Supervisor) -> bool {
+    for life in s.book.lives {
+        if !(life is .Idle { .. }) { return false }
+    }
+    true
+}
+
+priv fn Supervisor.finish_when_done(mut s: Supervisor, mut out: Vec<Action>) {
+    if !s.all_idle() { return }
+    let code: u8 = match s.book.phase {
+        .Stopping { cause: .Requested { forced }, .. } => if forced { 137 } else { 0 },
+        .Stopping { cause: .Failed { code }, .. } => code,
+        .Up => {
+            if s.settings.cron_active || s.has_required() { return }
+            0
+        }
+        .Preparing | .Finished => return,
+    }
+    s.book.phase = .Finished
+    out.push(.Finish { code })
+}
+
+priv fn Supervisor.has_required(s: Supervisor) -> bool {
+    for unit in s.units {
+        if unit.role is .Required { return true }
+    }
+    false
+}

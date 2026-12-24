@@ -1,0 +1,133 @@
+namespace undermind
+
+priv fn words(line: str) -> Vec<str> {
+    if line.is_empty() { [] } else { [word.clone() for word in line.split(" ")] }
+}
+
+priv fn vars(pairs: Vec<(str, str)>) -> Vec<EnvVar> {
+    [EnvVar { name: pair.0.clone(), value: pair.1.clone() } for pair in pairs]
+}
+
+priv fn started(line: str, env: Vec<(str, str)>) -> Options needs { std.test.Asserts } fails { ParseStop } {
+    match parse_request(words(line), vars(env))? {
+        .Start { options } => options,
+        _ => {
+            std.test.fail_msg("expected a start request")
+            Options {}
+        },
+    }
+}
+
+priv fn usage_error(line: str, env: Vec<(str, str)>) -> str {
+    try {
+        let _ = parse_request(words(line), vars(env))?
+        "accepted"
+    } catch {
+        ParseStop.Bad { error } => error.message.clone(),
+        ParseStop.Help { .. } => "help",
+    }
+}
+
+test "start without flags or variables takes every default" {
+    assert started("start", [])? == Options {}
+}
+
+test "every start flag sets its option" {
+    let line: str = "start -f P --only a,b --except c --scale a=2,b=0 --no-port --before m --can-die a --cron-tz UTC --cron-timeout 30 --shell none --grace 2 --log json --socket /s --no-cron"
+    assert started(line, [])? == Options {
+        procfile: "P", only: ["a", "b"], except: ["c"], scale: [("a", 2), ("b", 0)], no_port: true,
+        before: .Some("m"), can_die: ["a"], no_cron: true, cron_tz: .Some("UTC"),
+        cron_timeout_secs: .Some(30), shell: .None, grace_secs: 2, log: .Json, socket: "/s",
+    }
+}
+
+test "every start flag has an UNDERMIND variable" {
+    let env: Vec<(str, str)> = [
+        ("UNDERMIND_PROCFILE", "P"), ("UNDERMIND_ONLY", "a,b"), ("UNDERMIND_EXCEPT", "c"),
+        ("UNDERMIND_SCALE", "a=2,b=0"), ("UNDERMIND_NO_PORT", "1"), ("UNDERMIND_BEFORE", "m"),
+        ("UNDERMIND_CAN_DIE", "a"), ("UNDERMIND_CRON", "j=0 3 * * *;k=@daily;"),
+        ("UNDERMIND_NO_CRON", "true"), ("UNDERMIND_CRON_TZ", "UTC"), ("UNDERMIND_CRON_TIMEOUT", "30"),
+        ("UNDERMIND_SHELL", "sh"), ("UNDERMIND_GRACE", "2"), ("UNDERMIND_LOG", "raw"),
+        ("UNDERMIND_SOCKET", "/s"),
+    ]
+    assert started("start", env)? == Options {
+        procfile: "P", only: ["a", "b"], except: ["c"], scale: [("a", 2), ("b", 0)], no_port: true,
+        before: .Some("m"), can_die: ["a"], cron: ["j=0 3 * * *;k=@daily;"], no_cron: true,
+        cron_tz: .Some("UTC"), cron_timeout_secs: .Some(30), shell: .Sh, grace_secs: 2, log: .Raw,
+        socket: "/s",
+    }
+}
+
+test "a flag wins over its variable" {
+    let options: Options = started(
+        "start --grace 1 --only web --no-port",
+        [("UNDERMIND_GRACE", "9"), ("UNDERMIND_ONLY", "worker"), ("UNDERMIND_NO_PORT", "nonsense")],
+    )?
+    assert options.grace_secs == 1
+    assert options.only == ["web"]
+    assert options.no_port
+}
+
+test "any cron flag replaces the whole cron variable" {
+    let args: Vec<str> = ["start", "--cron", "a=* * * * *", "--cron", "b=@hourly"]
+    match parse_request(args, vars([("UNDERMIND_CRON", "c=@daily")]))? {
+        .Start { options } => assert options.cron == ["a=* * * * *", "b=@hourly"],
+        _ => assert false,
+    }
+}
+
+test "a boolean variable is off when 0, false or empty" {
+    for value in ["0", "false", ""] {
+        assert !started("start", [("UNDERMIND_NO_CRON", value.clone())])?.no_cron
+    }
+}
+
+test "a boolean variable with any other value is refused by name" {
+    assert usage_error("start", [("UNDERMIND_NO_CRON", "yes")]).contains("UNDERMIND_NO_CRON is 'yes'")
+}
+
+test "the time zone falls back to TZ without its leading colon" {
+    assert started("start", [("TZ", ":Europe/Paris")])?.cron_tz == .Some("Europe/Paris")
+    assert started("start --cron-tz UTC", [("TZ", "Europe/Paris")])?.cron_tz == .Some("UTC")
+    assert started("start", [("TZ", "")])?.cron_tz == .None
+}
+
+test "check takes the same flags as start" {
+    assert parse_request(words("check --grace 3"), [])? == Request.Check { options: Options { grace_secs: 3 } }
+}
+
+test "status, restart and run reach the socket given by flag, variable or default" {
+    assert parse_request(words("status"), [])? == Request.Status { socket: "/tmp/undermind.sock" }
+    assert parse_request(words("restart worker.2 --socket /a"), [])? == Request.Restart { socket: "/a", target: "worker.2" }
+    assert parse_request(words("run cleanup"), vars([("UNDERMIND_SOCKET", "/b")]))? == Request.Run { socket: "/b", job: "cleanup" }
+}
+
+test "commands that talk to a running Undermind take no other flag" {
+    for line in ["status --grace 1", "restart web -f P", "run job --no-cron"] {
+        assert usage_error(line, []).contains("unexpected argument")
+    }
+}
+
+test "a wrong command line names what is at fault" {
+    assert usage_error("start --nope", []).contains("--nope")
+    assert usage_error("start --shell fish", []).contains("fish")
+    assert usage_error("start --grace soon", []).contains("soon")
+    assert usage_error("start --log xml", []).contains("--log is 'xml'")
+    assert usage_error("restart", []).contains("required")
+    assert usage_error("", []).contains("subcommand")
+}
+
+test "a scale that is not NAME=NUMBER is refused" {
+    for item in ["web", "web=", "web=-1", "web=two"] {
+        assert usage_error("start --scale $item", []).contains("NAME=NUMBER")
+    }
+}
+
+test "scaling one name twice is refused" {
+    assert usage_error("start --scale web=1 --scale web=2", []).contains("'web' twice")
+}
+
+test "asking for help is not a mistake" {
+    assert usage_error("--help", []) == "help"
+    assert usage_error("start --help", []) == "help"
+}

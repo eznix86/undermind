@@ -1,0 +1,383 @@
+namespace undermind
+
+priv const WEB_PID: i32 = 101
+priv const WEB_OUT: i32 = 1011
+priv const WEB_ERR: i32 = 1012
+priv const WORKER_PID: i32 = 102
+priv const WORKER_OUT: i32 = 1021
+
+priv bundle Faked = { std.sys.Clock.Test, std.sys.Signals.Test, Platform.Fake }
+
+priv fn rigged(procfile: str, options: Options) -> Engine needs { Platform, std.sys.Clock } fails { ConfigError, std.os.Errno } {
+    let plan = make_plan(parse_procfile(procfile)?, options, parse_cron_rules(options.cron)?)?
+    let timetable = timetable_of(options, plan, time.TimeZone.utc(), std.sys.Clock.wall().ns)
+    let settings = settings_of(options, plan.jobs.len())
+    let engine = Engine.new(Setup {
+        plan,
+        settings,
+        launcher: Launcher { shell: true, env: [], no_port: true },
+        timetable,
+        format: .Text,
+        listener: .Some(Platform.listen("/fake.sock")?),
+        socket: "/fake.sock",
+    })
+    engine.boot()
+    engine
+}
+
+priv fn pair(options: Options) -> Engine needs { Platform, std.sys.Clock } fails { ConfigError, std.os.Errno } {
+    rigged("web: serve\nworker: work\n", options)?
+}
+
+priv fn watching() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Term, .Int, .Hup])?
+}
+
+priv fn spin(mut e: Engine, watcher: view std.sys.SignalWatcher, turns: u64) needs { Platform, std.sys.Clock, std.sys.Signals } {
+    for _ in 0..turns { e.turn(watcher) }
+}
+
+priv fn position_of(calls: Vec<str>, wanted: str) -> u64 {
+    for i in 0..calls.len() {
+        if calls[i] == wanted { return i }
+    }
+    std.u64.MAX
+}
+
+priv fn times_called(calls: Vec<str>, wanted: str) -> u64 {
+    [c.clone() for c in calls if c == wanted].len()
+}
+
+test "a child's group is killed before its exit is reaped" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        Fake.exit(WEB_PID, .Code { code: 3 })
+        spin(mut engine, watcher, 1)
+        let calls = Fake.calls()
+        assert position_of(calls, "signal 101 9") < position_of(calls, "reap 101")
+        assert position_of(calls, "reap 101") < position_of(calls, "signal 102 15")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "an orphan is reaped and nothing is logged about it" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        spin(mut engine, watcher, 1)
+        let before: str = Fake.written(2)
+        Fake.exit(555, .Code { code: 1 })
+        spin(mut engine, watcher, 3)
+        assert Fake.calls().contains("reap 555")
+        assert !Fake.calls().contains("signal 555 9")
+        assert Fake.written(2) == before
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a blocked stdout stops child reads but not signal handling or reaping" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        Fake.block(1)
+        let line: str = "${"x".repeat(1000)}\n"
+        for _ in 0..600 {
+            Fake.emit(WEB_OUT, line)
+            spin(mut engine, watcher, 1)
+        }
+        assert engine.console.out.pending() < 300_000
+        let waiting: u64 = engine.console.out.pending()
+        Fake.emit(WORKER_OUT, "late\n")
+        spin(mut engine, watcher, 3)
+        assert engine.console.out.pending() == waiting
+        std.sys.Signals.Test.inject(.Hup)
+        Fake.exit(WORKER_PID, .Code { code: 2 })
+        spin(mut engine, watcher, 1)
+        assert Fake.calls().contains("signal 101 1")
+        assert Fake.calls().contains("reap 102")
+        assert Fake.written(2).contains("worker.1 exited with code 2")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "lines of two children never mix, however their output arrives" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        Fake.emit(WEB_OUT, "hel")
+        Fake.emit(WORKER_OUT, "wor")
+        spin(mut engine, watcher, 1)
+        Fake.emit(WORKER_OUT, "ld\n")
+        Fake.emit(WEB_OUT, "lo\n")
+        Fake.emit(WEB_ERR, "oops\n")
+        spin(mut engine, watcher, 1)
+        assert Fake.written(1) == "web.1    | hello\nworker.1 | world\n"
+        assert Fake.written(2).ends_with("web.1    | oops\n")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a pipe's unfinished line is written when it closes, even after its process exited" {
+    provide { Faked } {
+        let engine = pair(Options { can_die: ["web"] })?
+        let watcher = watching()?
+        Fake.exit(WEB_PID, .Code { code: 0 })
+        spin(mut engine, watcher, 1)
+        Fake.emit(WEB_OUT, "last words")
+        Fake.hang_up(WEB_OUT)
+        spin(mut engine, watcher, 3)
+        assert Fake.written(1) == "web.1    | last words\n"
+        assert times_called(Fake.calls(), "close 1011") == 1
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a start is logged with the process, its pid and nothing for a missing port" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        spin(mut engine, watcher, 1)
+        assert Fake.written(2).contains("undermind | web.1 started, pid 101\n")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a restart is answered only after the new process has started" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        let client = Fake.call_in("{\"v\":1,\"cmd\":\"restart\",\"target\":\"worker.1\"}\n")
+        spin(mut engine, watcher, 3)
+        assert Fake.calls().contains("signal 102 15")
+        assert Fake.written(client) == ""
+        Fake.exit(WORKER_PID, .Signal { number: 15 })
+        spin(mut engine, watcher, 3)
+        assert times_called(Fake.calls(), "spawn work") == 2
+        assert Fake.written(client) == "{\"v\":1,\"ok\":true}\n"
+        assert !Fake.calls().contains("signal 101 15")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a client that hangs up while its restart runs does not stop time from passing" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        let client = Fake.call_in("{\"v\":1,\"cmd\":\"restart\",\"target\":\"worker\"}\n")
+        spin(mut engine, watcher, 3)
+        Fake.hang_up(client)
+        Fake.lose_reader(client)
+        let before: u64 = std.sys.Clock.now()
+        spin(mut engine, watcher, 4)
+        assert std.sys.Clock.now() - before == 200_000_000
+        Fake.exit(WORKER_PID, .Signal { number: 15 })
+        spin(mut engine, watcher, 2)
+        assert Fake.calls().contains("close $client")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a target that names nothing is refused by name" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        let client = Fake.call_in("{\"v\":1,\"cmd\":\"restart\",\"target\":\"wrok\"}\n")
+        spin(mut engine, watcher, 3)
+        assert Fake.written(client) == "{\"v\":1,\"ok\":false,\"error\":\"there is no process named 'wrok'\"}\n"
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+priv fn asked_status(mut e: Engine, watcher: view std.sys.SignalWatcher) -> StatusReport needs { Platform, Fake, std.sys.Clock, std.sys.Signals, std.test.Asserts } {
+    let client = Fake.call_in(encode_request(.Status))
+    spin(mut e, watcher, 3)
+    try {
+        let reply = decode_reply(std.bytes.of_str(Fake.written(client)).view_of())?
+        if reply is .Report { report } { return report.clone() }
+    } catch {
+        ConfigError { message } => std.test.fail_msg(message),
+    }
+    std.test.fail_msg("status was not answered with a report")
+    StatusReport { healthy: false, processes: [], jobs: [] }
+}
+
+test "a job starts when its time comes" {
+    provide { Faked } {
+        let engine = rigged("web: serve\nclean: scrub\n", Options { cron: ["clean=* * * * *"] })?
+        let watcher = watching()?
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 60_000_000_000 })
+        spin(mut engine, watcher, 1)
+        assert times_called(Fake.calls(), "spawn scrub") == 1
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "with --no-cron a job never starts and has no next run" {
+    provide { Faked } {
+        let options = Options { cron: ["clean=* * * * *"], no_cron: true }
+        let engine = rigged("web: serve\nclean: scrub\n", options)?
+        let watcher = watching()?
+        for _ in 0..5 {
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: 60_000_000_000 })
+            spin(mut engine, watcher, 1)
+        }
+        assert !Fake.calls().contains("spawn scrub")
+        assert asked_status(mut engine, watcher).jobs[0].next_run == .None
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "no job starts during shutdown and waiting for it does not spin" {
+    provide { Faked } {
+        let engine = rigged("web: serve\nclean: scrub\n", Options { cron: ["clean=* * * * *"], grace_secs: 3600 })?
+        let watcher = watching()?
+        std.sys.Signals.Test.inject(.Term)
+        spin(mut engine, watcher, 1)
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 60_000_000_000 })
+        let before: u64 = std.sys.Clock.now()
+        spin(mut engine, watcher, 4)
+        assert std.sys.Clock.now() - before == 200_000_000
+        assert !Fake.calls().contains("spawn scrub")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a process that ignores the stop request is killed when the grace period ends" {
+    provide { Faked } {
+        let engine = pair(Options { grace_secs: 1 })?
+        let watcher = watching()?
+        std.sys.Signals.Test.inject(.Term)
+        spin(mut engine, watcher, 1)
+        let asked_at: u64 = now_ms()
+        while !Fake.calls().contains("signal 101 9") { spin(mut engine, watcher, 1) }
+        let waited: u64 = now_ms() - asked_at
+        assert waited >= 950 && waited <= 1050
+        Fake.exit(WEB_PID, .Signal { number: 9 })
+        Fake.exit(WORKER_PID, .Signal { number: 9 })
+        spin(mut engine, watcher, 1)
+        assert engine.code == .Some(137)
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "the drain ends after 500 ms even when a grandchild keeps a pipe open" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        Fake.emit(WEB_OUT, "half a line")
+        std.sys.Signals.Test.inject(.Term)
+        Fake.exit(WEB_PID, .Code { code: 0 })
+        Fake.exit(WORKER_PID, .Code { code: 0 })
+        let before: u64 = now_ms()
+        assert engine.complete(watcher) == 0
+        let took: u64 = now_ms() - before
+        assert took >= 500 && took <= 600
+        assert Fake.written(1) == "web.1    | half a line\n"
+        assert Fake.calls().contains("unlink /fake.sock")
+        assert Fake.calls().contains("close 1011")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a waiting client is answered before the run ends" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        let client = Fake.call_in("{\"v\":1,\"cmd\":\"restart\",\"target\":\"web\"}\n")
+        spin(mut engine, watcher, 3)
+        std.sys.Signals.Test.inject(.Term)
+        Fake.exit(WEB_PID, .Signal { number: 15 })
+        Fake.exit(WORKER_PID, .Signal { number: 15 })
+        assert engine.complete(watcher) == 0
+        assert Fake.written(client).contains("shutdown began")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a program that cannot be started ends the run with a readable reason" {
+    provide { Faked } {
+        let engine = rigged("web: missing\n", Options {})?
+        let watcher = watching()?
+        assert engine.complete(watcher) == 1
+        assert Fake.written(2).contains("web.1 failed to start: cannot run /bin/sh: No such file or directory")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a process queued behind one that fails to spawn is never started" {
+    provide { Faked } {
+        let engine = rigged("web: missing\nworker: work\n", Options {})?
+        let watcher = watching()?
+        assert engine.complete(watcher) == 1
+        assert !Fake.calls().contains("spawn work")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+priv fn stopped_around_a_straggler(mut e: Engine, watcher: view std.sys.SignalWatcher) needs { Platform, Fake, std.sys.Clock, std.sys.Signals, std.sys.Signals.TestControl } {
+    Fake.outlive(WEB_PID)
+    std.sys.Signals.Test.inject(.Term)
+    spin(mut e, watcher, 1)
+    Fake.exit(WEB_PID, .Signal { number: 15 })
+    Fake.exit(WORKER_PID, .Signal { number: 15 })
+    spin(mut e, watcher, 3)
+}
+
+test "a group that outlives its stopped leader holds the run until it empties" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        stopped_around_a_straggler(mut engine, watcher)
+        assert Fake.calls().contains("reap 101")
+        assert !Fake.calls().contains("signal 101 9")
+        assert engine.code == .None
+        Fake.empty_group(WEB_PID)
+        spin(mut engine, watcher, 1)
+        assert engine.code == .Some(0)
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a group with members left at the deadline is killed and the run ends with 137" {
+    provide { Faked } {
+        let engine = pair(Options { grace_secs: 1 })?
+        let watcher = watching()?
+        stopped_around_a_straggler(mut engine, watcher)
+        assert engine.complete(watcher) == 137
+        assert Fake.calls().contains("signal 101 9")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a group found empty is never signalled again, even by a second stop" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        stopped_around_a_straggler(mut engine, watcher)
+        Fake.empty_group(WEB_PID)
+        std.sys.Signals.Test.inject(.Term)
+        assert engine.complete(watcher) == 0
+        assert times_called(Fake.calls(), "signal 101 15") == 1
+        assert !Fake.calls().contains("signal 101 9")
+        std.sys.Signals.close(move watcher)?
+    }
+}
+
+test "a refused log write is retried every 50 ms instead of at once" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        spin(mut engine, watcher, 1)
+        Fake.refuse(1)
+        Fake.emit(WEB_OUT, "kept\n")
+        spin(mut engine, watcher, 1)
+        let before: u64 = now_ms()
+        spin(mut engine, watcher, 4)
+        assert now_ms() - before == 200
+        Fake.unblock(1)
+        spin(mut engine, watcher, 1)
+        assert Fake.written(1) == "web.1    | kept\n"
+        std.sys.Signals.close(move watcher)?
+    }
+}

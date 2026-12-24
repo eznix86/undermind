@@ -1,0 +1,249 @@
+namespace undermind
+
+@derive(Eq, Show)
+pub struct Launch {
+    pub program: str
+    pub argv: Vec<str>
+    pub env: Vec<EnvVar>
+}
+
+pub fn shell_launch(command: str, env: Vec<EnvVar>) -> Launch {
+    Launch { program: "/bin/sh", argv: ["/bin/sh", "-c", command.clone()], env: env.clone() }
+}
+
+pub fn direct_launch(command: str, env: Vec<EnvVar>) -> Launch fails { ConfigError } {
+    let parsed = parse_command(command)?
+    let child = env.clone()
+    for assignment in parsed.assignments {
+        let value = assignment.value.expand(child)
+        set_var(mut child, assignment.name, value)
+    }
+    let argv: Vec<str> = []
+    for word in parsed.words {
+        let arg = word.expand(env)
+        if !arg.is_empty() || !word.vanishes_when_empty() { argv.push(arg) }
+    }
+    if argv.is_empty() || argv[0].is_empty() { fail no_program() }
+    Launch { program: argv[0].clone(), argv, env: child }
+}
+
+pub fn check_direct(command: str) fails { ConfigError } {
+    let _ = parse_command(command)?
+}
+
+priv enum Part {
+    Text { text: str },
+    Var { name: str },
+    QuotedVar { name: str },
+}
+
+priv struct Word { parts: Vec<Part> }
+
+priv struct Assignment { name: str, value: Word }
+
+priv struct Command { assignments: Vec<Assignment>, words: Vec<Word> }
+
+priv fn Word.expand(word: Word, env: Vec<EnvVar>) -> str {
+    let out = ""
+    for part in word.parts {
+        match part {
+            .Text(text) => out.push(text),
+            .Var(name) | .QuotedVar(name) => if find_var(env, name) is .Some(i) { out.push(env[i].value) },
+        }
+    }
+    out
+}
+
+priv fn Word.vanishes_when_empty(word: Word) -> bool {
+    for part in word.parts {
+        if !(part is .Var(_)) { return false }
+    }
+    true
+}
+
+priv fn find_var(env: Vec<EnvVar>, name: str) -> Option<u64> {
+    for i in 0..env.len() {
+        if env[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn set_var(mut env: Vec<EnvVar>, name: str, move value: str) {
+    if find_var(env, name) is .Some(i) {
+        env[i].value = value
+    } else {
+        env.push(EnvVar { name: name.clone(), value })
+    }
+}
+
+priv fn parse_command(source: str) -> Command fails { ConfigError } {
+    let scanner = Scanner { source: source.clone(), pos: 0 }
+    let assignments: Vec<Assignment> = []
+    let words: Vec<Word> = []
+    loop {
+        scanner.skip_blanks()
+        let .Some(first) = scanner.peek() else { break }
+        if words.is_empty() && scanner.assignment_name() is .Some(name) {
+            if scanner.peek() is .Some('~') { fail unsupported("~") }
+            assignments.push(Assignment { name, value: scanner.word()? })
+        } else {
+            if first == '~' { fail unsupported("~") }
+            if first == '#' { fail unsupported("#") }
+            words.push(scanner.word()?)
+        }
+    }
+    if words.is_empty() { fail no_program() }
+    Command { assignments, words }
+}
+
+priv struct Scanner { source: str, pos: u64 }
+
+priv fn Scanner.peek(s: Scanner) -> Option<u8> { s.peek_at(0) }
+
+priv fn Scanner.peek_at(s: Scanner, ahead: u64) -> Option<u8> {
+    let at = s.pos + ahead
+    if at < s.source.len() { .Some(s.source.byte(at)) } else { .None }
+}
+
+priv fn Scanner.skip_blanks(mut s: Scanner) {
+    while s.peek() is .Some(' ' | '\t') { s.pos += 1 }
+}
+
+priv fn Scanner.take_while(mut s: Scanner, wanted: |u8| -> bool) -> str {
+    let start = s.pos
+    while s.peek() is .Some(b) && wanted(b) { s.pos += 1 }
+    s.source[start..s.pos].clone()
+}
+
+priv fn Scanner.take_char(mut s: Scanner) -> str {
+    let start = s.pos
+    s.pos += 1
+    while !s.source.is_char_boundary(s.pos) { s.pos += 1 }
+    s.source[start..s.pos].clone()
+}
+
+priv fn Scanner.name(mut s: Scanner) -> Option<str> {
+    let .Some(first) = s.peek() else { return .None }
+    if !is_name_start(first) { return .None }
+    .Some(s.take_while { b => is_name_byte(b) })
+}
+
+priv fn Scanner.assignment_name(mut s: Scanner) -> Option<str> {
+    let start = s.pos
+    let name = s.name()
+    if name.is_some() && s.peek() is .Some('=') {
+        s.pos += 1
+        return name
+    }
+    s.pos = start
+    .None
+}
+
+priv fn Scanner.word(mut s: Scanner) -> Word fails { ConfigError } {
+    let parts: Vec<Part> = []
+    loop {
+        let .Some(b) = s.peek() else { break }
+        match b {
+            ' ' | '\t' => break,
+            '\'' => parts.push(s.single_quoted()?),
+            '"' => s.double_quoted(mut parts)?,
+            '\\' => parts.push(s.escaped()?),
+            '$' => parts.push(s.dollar(false)?),
+            _ if is_shell_syntax(b) => fail unsupported(s.operator()),
+            _ => parts.push(.Text(s.take_while { b => is_plain(b) })),
+        }
+    }
+    Word { parts }
+}
+
+priv fn Scanner.single_quoted(mut s: Scanner) -> Part fails { ConfigError } {
+    s.pos += 1
+    let text = s.take_while { b => b != '\'' }
+    if s.peek().is_none() { fail ConfigError { message: "unclosed single quote" } }
+    s.pos += 1
+    .Text(text)
+}
+
+priv fn Scanner.double_quoted(mut s: Scanner, mut parts: Vec<Part>) fails { ConfigError } {
+    s.pos += 1
+    parts.push(.Text(""))
+    loop {
+        let .Some(b) = s.peek() else { fail ConfigError { message: "unclosed double quote" } }
+        match b {
+            '"' => break,
+            '`' => fail unsupported("`"),
+            '$' => parts.push(s.dollar(true)?),
+            '\\' => parts.push(.Text(s.quoted_escape())),
+            _ => parts.push(.Text(s.take_while { b => b != '"' && b != '`' && b != '$' && b != '\\' })),
+        }
+    }
+    s.pos += 1
+}
+
+priv fn Scanner.quoted_escape(mut s: Scanner) -> str {
+    if s.peek_at(1) is .Some('$' | '`' | '"' | '\\') { s.pos += 1 }
+    s.take_char()
+}
+
+priv fn Scanner.escaped(mut s: Scanner) -> Part fails { ConfigError } {
+    s.pos += 1
+    if s.peek().is_none() { fail ConfigError { message: "trailing backslash; nothing follows it to escape" } }
+    .Text(s.take_char())
+}
+
+priv fn Scanner.dollar(mut s: Scanner, quoted: bool) -> Part fails { ConfigError } {
+    s.pos += 1
+    let name = match s.peek() {
+        .Some('{') => s.braced_name()?,
+        .Some('(') => fail unsupported(if s.peek_at(1) is .Some('(') { "$$((" } else { "$$(" }),
+        .Some('?' | '$' | '!' | '@' | '#' | '*' | '-') => fail unsupported("$$${s.take_char()}"),
+        .Some(b) if std.text.is_ascii_digit(b) => fail unsupported("$$${s.take_char()}"),
+        _ => {
+            let .Some(name) = s.name() else { return .Text("$$") }
+            name
+        },
+    }
+    if quoted { .QuotedVar(name) } else { .Var(name) }
+}
+
+priv fn Scanner.braced_name(mut s: Scanner) -> str fails { ConfigError } {
+    s.pos += 1
+    if s.name() is .Some(name) && s.peek() is .Some('}') {
+        s.pos += 1
+        return name.clone()
+    }
+    fail ConfigError {
+        message: "direct mode supports only a plain name in $${...}; put the command in a script or use --shell sh",
+    }
+}
+
+priv fn Scanner.operator(s: Scanner) -> str {
+    match (s.source.byte(s.pos), s.peek_at(1)) {
+        ('&', .Some('&')) => "&&",
+        ('|', .Some('|')) => "||",
+        ('\n', _) => "a newline",
+        _ => s.source[s.pos..s.pos + 1].clone(),
+    }
+}
+
+priv fn is_name_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn is_shell_syntax(b: u8) -> bool {
+    b is '|' | '&' | ';' | '<' | '>' | '*' | '?' | '[' | '(' | ')' | '`' | '{' | '}' | '\n'
+}
+
+priv fn is_plain(b: u8) -> bool {
+    !is_shell_syntax(b) && !(b is ' ' | '\t' | '\'' | '"' | '\\' | '$')
+}
+
+priv fn unsupported(syntax: str) -> ConfigError {
+    ConfigError {
+        message: "${syntax} is shell syntax that direct mode does not support; put the command in a script or use --shell sh",
+    }
+}
+
+priv fn no_program() -> ConfigError {
+    ConfigError { message: "the command has no program to run" }
+}

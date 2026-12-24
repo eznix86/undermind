@@ -1,0 +1,3 @@
+web: httpd -f -p $PORT -h www
+worker: while true; do echo working; sleep 10; done
+cleanup: find /tmp -name '*.cache' -delete && echo cleaned

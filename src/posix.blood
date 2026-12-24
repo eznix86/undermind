@@ -1,0 +1,547 @@
+namespace undermind
+
+@derive(Copy, Eq, Show)
+pub struct Child {
+    pub pid: i32
+    pub stdout: i32
+    pub stderr: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Watch {
+    pub fd: i32
+    pub write: bool
+    pub ready: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReadResult { Data { count: u64 }, Empty, Closed }
+
+@derive(Copy, Eq, Show)
+pub enum WriteResult {
+    Wrote { count: u64 },
+    Full,
+    Refused,
+    Closed,
+}
+
+pub service Platform {
+    fn spawn(program: str, argv: Vec<str>, env: Vec<EnvVar>) -> Child fails { std.os.Errno };
+    fn next_exit() -> Option<(i32, Exit)>;
+    fn reap(pid: i32);
+    fn signal_group(pid: i32, signal: i32);
+    fn group_alive(pgid: i32) -> bool;
+    fn wait_ready(mut watches: Vec<Watch>, timeout_ms: u64);
+    fn read(fd: i32, mut into: Vec<u8>) -> ReadResult;
+    fn write(fd: i32, bytes: [u8]) -> WriteResult;
+    fn log_fd(fd: i32) -> i32;
+    fn close(fd: i32);
+    fn probe_port(port: u16) -> Probe;
+    fn has_shell() -> bool;
+    fn listen(path: str) -> i32 fails { std.os.Errno };
+    fn accept(listener: i32) -> Option<i32>;
+    fn connect(path: str) -> i32 fails { std.os.Errno };
+    fn unlink(path: str);
+    fn is_pid_one() -> bool;
+}
+
+@repr(C)
+pub struct PathBuffer { pub bytes: [u8; 1024] }
+
+pub extern service PosixCalls {
+    fn poll(mut fds: [std.os.PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+    /// `fcntl` is variadic in C, and macOS on arm64 passes variadic arguments on the stack.
+    fn fcntl_path(fd: i32, cmd: i32, ...mut path: PathBuffer) -> i32 fails { std.os.Errno } = "fcntl";
+}
+
+pub layer Platform.Posix: Platform needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, PosixCalls } {
+    let previous: u64 = ignore_sigpipe()
+    let inherited: u64 = restore_sigchld()
+    let sockets: std.sync.Shared<std.sync.Mutex<Vec<SocketFile>>> = std.sync.Shared.new_mutex<Vec<SocketFile>>([])
+
+    fn spawn(program: str, argv: Vec<str>, env: Vec<EnvVar>) -> Child fails { std.os.Errno } {
+        start_child(find_program(program, env)?, argv, env)?
+    }
+
+    fn next_exit() -> Option<(i32, Exit)> {
+        peek_exit()
+    }
+
+    fn reap(pid: i32) {
+        reap_child(pid)
+    }
+
+    fn signal_group(pid: i32, signal: i32) {
+        if pid > 1 { let _ = std.sys.ProcSys.kill(0 - pid, signal) }
+    }
+
+    fn group_alive(pgid: i32) -> bool {
+        has_member(pgid)
+    }
+
+    fn wait_ready(mut watches: Vec<Watch>, timeout_ms: u64) {
+        poll_watches(mut watches, timeout_ms)
+    }
+
+    fn read(fd: i32, mut into: Vec<u8>) -> ReadResult {
+        read_chunk(fd, mut into)
+    }
+
+    fn write(fd: i32, bytes: [u8]) -> WriteResult {
+        write_chunk(fd, bytes)
+    }
+
+    fn log_fd(fd: i32) -> i32 {
+        log_descriptor(fd)
+    }
+
+    fn close(fd: i32) {
+        close_raw(fd)
+    }
+
+    fn probe_port(port: u16) -> Probe {
+        probe(port)
+    }
+
+    fn has_shell() -> bool {
+        is_executable("/bin/sh")
+    }
+
+    fn listen(path: str) -> i32 fails { std.os.Errno } {
+        let listener = open_listener(path)?
+        if socket_file(path) is .Some(file) {
+            std.sync.Shared.with_mutex<Vec<SocketFile>, ()>(sockets, |mut made: Vec<SocketFile>| { made.push(file.clone()) })
+        }
+        listener
+    }
+
+    fn accept(listener: i32) -> Option<i32> {
+        accept_trusted(listener)
+    }
+
+    fn connect(path: str) -> i32 fails { std.os.Errno } {
+        std.os.into_raw(std.os.unix_connect(path)?)
+    }
+
+    fn unlink(path: str) {
+        if socket_file(path) is .Some(found) {
+            let ours: bool = std.sync.Shared.with_mutex<Vec<SocketFile>, bool>(sockets, |mut made: Vec<SocketFile>| -> bool {
+                made.contains(found)
+            })
+            if ours { remove_socket(path) }
+        }
+    }
+
+    fn is_pid_one() -> bool {
+        std.os.current_pid() == 1
+    }
+}
+
+priv fn ignore_sigpipe() -> u64 needs { std.sys.ProcSys } {
+    std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_IGN)
+}
+
+priv fn restore_sigchld() -> u64 needs { std.sys.ProcSys } {
+    std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_DFL)
+}
+
+@derive(Eq)
+priv struct SocketFile {
+    path: str
+    id: std.sys.FileId
+}
+
+priv fn socket_file(path: str) -> Option<SocketFile> needs { std.sys.Fs } {
+    let id: Option<std.sys.FileId> = try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+    let .Some(id) = id else { return .None }
+    .Some(SocketFile { path: path.clone(), id })
+}
+
+priv const DEFAULT_PATH: str = "/usr/local/bin:/usr/bin:/bin"
+priv const SPAWN_FLAGS: i16 = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+priv const X_OK: i32 = 1
+priv const SOCKET_MODE: u32 = 384
+priv const FILE_TYPE_MASK: u16 = 61440
+priv const SOCKET_TYPE: u16 = 49152
+priv const FIFO_TYPE: u16 = 4096
+/// `F_GETPATH` in the `<sys/fcntl.h>` of macOS, which fills a buffer of `MAXPATHLEN`, 1024 bytes.
+priv const F_GETPATH: i32 = 50
+priv const BACKLOG: i32 = 16
+priv const READ_CHUNK: u64 = 65536
+/// An anonymous pipe that polls writable takes `PIPE_BUF` bytes without blocking.
+priv const WRITE_CHUNK: u64 = if std.os.linux() { 4096 } else { 512 }
+
+priv fn is_executable(path: str) -> bool needs { PosixCalls } {
+    allows_execute(path) && !allows_execute("$path/")
+}
+
+priv fn allows_execute(path: str) -> bool needs { PosixCalls } {
+    provide { std.mem.Arena } {
+        try { PosixCalls.access(std.ffi.CStr.from_str(path)?, X_OK)? == 0 } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn search_path(env: Vec<EnvVar>) -> str {
+    for v in env {
+        if v.name == "PATH" { return v.value.clone() }
+    }
+    DEFAULT_PATH
+}
+
+priv fn find_program(program: str, env: Vec<EnvVar>) -> str needs { std.sys.Fs, PosixCalls } fails { std.os.Errno } {
+    if program.contains("/") { return program.clone() }
+    if program.is_empty() { fail std.os.Errno { code: std.os.ENOENT } }
+    let denied = false
+    let dirs: str = search_path(env)
+    for dir in dirs.split(":") {
+        let candidate = if dir.is_empty() { "./$program" } else { "$dir/$program" }
+        if is_executable(candidate) { return candidate }
+        denied = denied || (exists(candidate) && !exists("$candidate/."))
+    }
+    fail std.os.Errno { code: if denied { std.os.EACCES } else { std.os.ENOENT } }
+}
+
+priv fn check(rc: i32) fails { std.os.Errno } {
+    if rc != 0 { fail std.os.Errno { code: rc } }
+}
+
+priv fn set_cloexec(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+}
+
+priv fn seal_descriptors() needs { std.os.Libc, std.sys.Fs } {
+    let open: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/dev/fd")? } catch { std.sys.IoError { .. } => [] }
+    for entry in open {
+        let fd: i32 = try { std.num.parse_i64(entry.name)?.to_i32() } catch {
+            std.Malformed { .. } => -1i32,
+            std.Overflow { .. } => -1i32,
+        }
+        if fd > 2 {
+            let _ = try { std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)? } catch { std.os.Errno { .. } => -1i32 }
+        }
+    }
+}
+
+priv fn close_raw(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+priv fn open_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut pipe)?
+    errdefer close_pipe(pipe)
+    set_cloexec(pipe.read)?
+    set_cloexec(pipe.write)?
+    std.os.fcntl_nonblocking(pipe.read, true)?
+    pipe
+}
+
+priv fn close_pipe(pipe: std.sys.PipePair) needs { std.os.Libc } {
+    close_raw(pipe.read)
+    close_raw(pipe.write)
+}
+
+priv fn start_child(path: str, argv: Vec<str>, env: Vec<EnvVar>) -> Child needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs } fails { std.os.Errno } {
+    seal_descriptors()
+    let out = open_pipe()?
+    errdefer close_raw(out.read)
+    defer close_raw(out.write)
+    let err = open_pipe()?
+    errdefer close_raw(err.read)
+    defer close_raw(err.write)
+    let pid = spawn_group_leader(path, argv, env, out.write, err.write)?
+    Child { pid, stdout: out.read, stderr: err.read }
+}
+
+priv fn spawn_group_leader(path: str, argv: Vec<str>, env: Vec<EnvVar>, out: i32, err: i32) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    check(std.sys.ProcSys.actions_init(mut actions))?
+    defer std.sys.ProcSys.actions_destroy(mut actions)
+    check(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0))?
+    check(std.sys.ProcSys.actions_dup(mut actions, out, 1))?
+    check(std.sys.ProcSys.actions_dup(mut actions, err, 2))?
+
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    check(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer std.sys.ProcSys.attrs_destroy(mut attrs)
+    let defaults = default_signals()
+    let mask = std.sys.SigSet { words: [0; 16] }
+    check(std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_FLAGS))?
+    check(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+    check(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
+    check(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+
+    let pid = std.sys.SpawnPid { value: 0 }
+    let pairs: Vec<str> = ["${v.name}=${v.value}" for v in env]
+    let file_actions = actions
+    let attributes = attrs
+    check(std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(file_actions), .Some(attributes), argv, pairs)?)?
+    pid.value
+}
+
+/// Signal `n` is bit `n - 1` of the first word on Linux and macOS.
+priv fn default_signals() -> std.sys.SigSet {
+    let signals: [i32; 7] = [std.os.SIGHUP, std.os.SIGINT, std.os.SIGQUIT, std.sys.SIGPIPE, std.os.SIGTERM, std.os.SIGUSR1, std.os.SIGUSR2]
+    let set = std.sys.SigSet { words: [0; 16] }
+    for signal in signals {
+        set.words[0] |= 1u64 << (signal - 1).to_u64()
+    }
+    set
+}
+
+priv fn peek_exit() -> Option<(i32, Exit)> needs { std.sys.ProcSys } {
+    let seen = try { std.sys.wait_no_reap(std.sys.P_ALL, 0, true)? } catch { std.sys.IoError { .. } => .None }
+    let .Some(info) = seen else { return .None }
+    let exit: Exit = match info.exit {
+        .Code { code } => .Code { code },
+        .Signal { number } => .Signal { number },
+        .Unknown => .Code { code: 255 },
+    }
+    .Some((info.pid, exit))
+}
+
+priv fn reap_child(pid: i32) needs { std.sys.ProcSys } {
+    if pid <= 0 { return }
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let interrupted = try {
+            let _ = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)?
+            false
+        } catch { std.os.Errno { code } => code == std.os.EINTR }
+        if !interrupted { break }
+        continue
+    }
+}
+
+priv fn poll_watches(mut watches: Vec<Watch>, timeout_ms: u64) needs { PosixCalls } {
+    let fds: Vec<std.os.PollFd> = [
+        std.os.PollFd { fd: w.fd, events: if w.write { std.os.POLLOUT } else { std.os.POLLIN }, revents: 0 }
+        for w in watches
+    ]
+    let limit: u64 = std.i32.MAX.to_u64()
+    let timeout: i32 = if timeout_ms < limit { timeout_ms.to_i32() } else { std.i32.MAX }
+    let polled = try { PosixCalls.poll(mut fds.items.slice_mut(0, fds.len()), timeout)? > 0 } catch { std.os.Errno { .. } => false }
+    for i in 0..watches.len() {
+        watches[i].ready = polled && fds[i].revents != 0
+    }
+}
+
+/// macOS answers EPERM when only zombies are left, and also for members of another user, which
+/// Undermind could not signal anyway.
+priv fn has_member(pgid: i32) -> bool needs { PosixCalls } {
+    if pgid <= 1 { return false }
+    try { PosixCalls.kill(0 - pgid, 0)? == 0 } catch {
+        std.os.Errno { code } => code == std.os.EPERM && !std.os.macos(),
+    }
+}
+
+priv fn is_retry(code: i32) -> bool {
+    code == std.os.EAGAIN || code == std.os.EINTR
+}
+
+priv fn read_chunk(fd: i32, mut into: Vec<u8>) -> ReadResult needs { std.os.Libc } {
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(READ_CHUNK, 0)
+        try {
+            let got = std.os.Libc.read(fd, mut buf)?
+            if got > 0 {
+                into.push_bytes(buf[0..got.to_u64()])
+                .Data { count: got.to_u64() }
+            } else {
+                .Closed
+            }
+        } catch {
+            std.os.Errno { code } => if is_retry(code) { .Empty } else { .Closed },
+        }
+    }
+}
+
+priv fn reader_is_gone(code: i32) -> bool {
+    code == std.os.EPIPE || code == std.os.EBADF
+}
+
+priv fn write_chunk(fd: i32, bytes: [u8]) -> WriteResult needs { std.os.Libc, PosixCalls } {
+    let watches: Vec<Watch> = [Watch { fd, write: true, ready: false }]
+    poll_watches(mut watches, 0)
+    if !watches[0].ready { return .Full }
+    let length: u64 = if bytes.len() < WRITE_CHUNK { bytes.len() } else { WRITE_CHUNK }
+    try {
+        .Wrote { count: std.os.Libc.write(fd, bytes[0..length])?.to_u64() }
+    } catch {
+        std.os.Errno { code } => if reader_is_gone(code) { .Closed } else { .Refused },
+    }
+}
+
+/// macOS polls a full named FIFO as writable and then blocks the write. Opening it again gives
+/// non-blocking flags that no other holder of `fd` shares.
+priv fn log_descriptor(fd: i32) -> i32 needs { std.os.Libc, std.sys.Fs, PosixCalls } {
+    if !std.os.macos() { return fd }
+    reopen_fifo(fd) ?? fd
+}
+
+priv fn reopen_fifo(fd: i32) -> Option<i32> needs { std.os.Libc, std.sys.Fs, PosixCalls } {
+    let .Some(wanted) = fifo_id(fd) else { return .None }
+    let .Some(path) = path_of(fd) else { return .None }
+    let flags = std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let own: i32 = try { std.os.Libc.open(path, flags, 0u32)? } catch { std.os.Errno { .. } => return .None }
+    if fifo_id(own) != .Some(wanted) {
+        close_raw(own)
+        return .None
+    }
+    .Some(own)
+}
+
+priv fn fifo_id(fd: i32) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let handle = std.os.from_raw(fd)
+    let seen: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_fd(handle)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move handle)
+    let .Some(stat) = seen else { return .None }
+    if (stat.mode & FILE_TYPE_MASK) != FIFO_TYPE { return .None }
+    stat.file_id()
+}
+
+priv fn path_of(fd: i32) -> Option<str> needs { PosixCalls } {
+    let buffer = PathBuffer { bytes: [0; 1024] }
+    try {
+        let _ = PosixCalls.fcntl_path(fd, F_GETPATH, mut buffer)?
+        let length = loop (i: u64 = 0) {
+            if i == 1024 || buffer.bytes[i] == 0 { break i }
+            continue(i + 1)
+        }
+        .Some(std.text.from_utf8_lossy(buffer.bytes[..length]))
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn probe(port: u16) -> Probe needs { std.os.Libc } {
+    let loopback: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let addresses: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port),
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), port),
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(loopback), port),
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0; 16]), port),
+    ]
+    for address in addresses {
+        let found = bind_at(address)
+        if !(found is .Free) { return found }
+    }
+    .Free
+}
+
+priv fn bind_at(address: std.sys.SocketAddr) -> Probe needs { std.os.Libc } {
+    try {
+        std.os.close_quiet(std.os.tcp_listen_with(address, std.sys.ListenOptions { backlog: 1 })?)
+        .Free
+    } catch {
+        std.os.Errno { code } => bind_failure(code),
+    }
+}
+
+priv fn bind_failure(code: i32) -> Probe {
+    if code == std.os.EAFNOSUPPORT || code == std.os.EADDRNOTAVAIL {
+        .Free
+    } else if code == std.os.EACCES {
+        .Denied
+    } else {
+        .Taken
+    }
+}
+
+priv fn is_socket(path: str) -> bool needs { std.sys.Fs } {
+    try { (std.sys.Fs.stat(path)?.mode & FILE_TYPE_MASK) == SOCKET_TYPE } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_socket(path: str) needs { std.os.Libc, std.sys.Fs } {
+    if !is_socket(path) { return }
+    let _ = try { std.os.Libc.unlink(path)? } catch { std.os.Errno { .. } => -1i32 }
+}
+
+priv fn clear_stale_socket(path: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    if !exists(path) { return }
+    if !is_socket(path) { fail std.os.Errno { code: std.os.ENOTSOCK } }
+    let answered = try {
+        std.os.close_quiet(std.os.unix_connect_nonblocking(path)?)
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ECONNREFUSED { fail std.os.Errno { code } }
+            false
+        },
+    }
+    if answered { fail std.os.Errno { code: std.os.EADDRINUSE } }
+    remove_socket(path)
+}
+
+priv fn restrict(path: str, mode: u32) needs { PosixCalls } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        try { let _ = PosixCalls.chmod(std.ffi.CStr.from_str(path)?, mode)? } catch {
+            std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
+            _ => ?,
+        }
+    }
+}
+
+priv fn open_listener(path: str) -> i32 needs { std.os.Libc, std.sys.Fs, PosixCalls } fails { std.os.Errno } {
+    clear_stale_socket(path)?
+    let fd = std.os.into_raw(std.os.unix_listen(path, BACKLOG)?)
+    errdefer remove_socket(path)
+    errdefer close_raw(fd)
+    restrict(path, SOCKET_MODE)?
+    std.os.fcntl_nonblocking(fd, true)?
+    fd
+}
+
+priv fn accept_trusted(listener: i32) -> Option<i32> needs { std.os.Libc } {
+    let server = std.os.from_raw(listener)
+    let client: Option<i32> = loop {
+        let got: Result<Option<i32>, i32> = try {
+            let peer = std.os.unix_accept(server)?
+            .Ok(admit(move peer))
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match got {
+            .Ok(admitted) => if admitted is .Some(_) { break admitted },
+            .Err(code) => if code != std.os.ECONNABORTED { break .None },
+        }
+        continue
+    }
+    let _ = std.os.into_raw(move server)
+    client
+}
+
+priv fn is_trusted_uid(uid: u32, ours: Option<u32>) -> bool {
+    uid == 0 || ours == .Some(uid)
+}
+
+priv fn admit(move peer: std.os.Fd) -> Option<i32> needs { std.os.Libc } {
+    let trusted = try {
+        is_trusted_uid(std.os.unix_peer(peer)?.uid(), std.os.current_euid())
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let raw = std.os.into_raw(move peer)
+    let ready = trusted && try {
+        std.os.fcntl_nonblocking(raw, true)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if ready {
+        .Some(raw)
+    } else {
+        close_raw(raw)
+        .None
+    }
+}

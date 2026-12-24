@@ -1,0 +1,6 @@
+worker: ./mock worker
+slow: ./mock slow 3
+stubborn: ./mock stubborn
+crash: ./mock crash 3
+spam: ./mock spam 1000
+vars: ./mock vars

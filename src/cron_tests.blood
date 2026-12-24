@@ -1,0 +1,282 @@
+namespace undermind
+
+priv const MINUTE: i64 = 60_000_000_000
+priv const SECOND: i64 = 1_000_000_000
+
+priv fn at(instant: str) -> i64 fails { std.Malformed } {
+    std.time.parse_rfc3339(instant)?.ns
+}
+
+/// A TZif v2 file with no listed transitions: the POSIX footer alone gives the rules.
+priv fn tzif(footer: str) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_tzif_block(mut w)
+    push_tzif_block(mut w)
+    w.push_u8('\n')
+    w.push_bytes(footer)
+    w.push_u8('\n')
+    w.into_vec()
+}
+
+priv fn push_tzif_block(mut w: std.bytes.Writer) {
+    w.push_bytes("TZif2")
+    for _ in 0..15 {
+        w.push_u8(0u8)
+    }
+    for count in [0u32, 0u32, 0u32, 0u32, 1u32, 4u32] {
+        w.push_u32_be(count)
+    }
+    for _ in 0..6 {
+        w.push_u8(0u8)
+    }
+    w.push_bytes("UTC")
+    w.push_u8(0u8)
+}
+
+priv fn paris() -> time.TimeZone fails { time.TzError } {
+    time.TimeZone.parse(tzif("CET-1CEST,M3.5.0,M10.5.0/3").view_of())?
+}
+
+priv fn timetable(rule: str, move zone: time.TimeZone, now_ns: i64) -> Timetable fails { ConfigError } {
+    Timetable.new([ScheduledJob { unit: 7, rule: parse_cron_rule(rule)? }], move zone, now_ns)
+}
+
+/// Wakes the way the event loop does, every `step_ns`, and returns the instants of the runs.
+priv fn observed_runs(mut t: Timetable, from_ns: i64, to_ns: i64, step_ns: i64) -> Vec<str> {
+    let seen: Vec<str> = []
+    loop (now: i64 = from_ns) {
+        if now > to_ns {
+            break
+        }
+        if !t.due(now).is_empty() {
+            seen.push(std.time.format_rfc3339(std.time.Timestamp { ns: now }))
+        }
+        continue(now + step_ns)
+    }
+    seen
+}
+
+priv fn rejection(text: str) -> str {
+    try {
+        let _ = parse_cron_rules([text.clone()])?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+priv fn zone_rejection(name: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = load_zone(name)?
+        ""
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+test "a rule is split at its first equals sign and surrounding blanks are dropped" {
+    let rule = parse_cron_rule(" sync-orders = */5 * * * * ")?
+    assert rule.name == "sync-orders"
+    assert rule.schedule == schedule.CronSchedule.parse("*/5 * * * *")?
+    assert rejection("a=b=c").contains("'b=c'")
+}
+
+test "one value may hold rules separated by semicolons, and blank items are ignored" {
+    let rules = parse_cron_rules([" ; cleanup=0 3 * * * ;; sync=@hourly; ", "report=@daily"])?
+    assert rules.len() == 3
+    assert rules[0].name == "cleanup"
+    assert rules[1].name == "sync"
+    assert rules[2].name == "report"
+    assert parse_cron_rules([""])?.is_empty()
+}
+
+test "a rule without an equals sign or without a name says how to write it" {
+    assert rejection("cleanup").contains("NAME=SCHEDULE")
+    assert rejection("=@daily").contains("no job name")
+}
+
+test "a bad schedule names the job, the field and the reason" {
+    let message = rejection("cleanup=0 24 * * *")
+    assert message.contains("job 'cleanup'")
+    assert message.contains("hour field")
+    assert message.contains("out of range")
+    assert rejection("c=0 0 30 2 *").contains("no calendar date")
+    assert rejection("c=*/0 * * * *").contains("positive number")
+    assert rejection("c=").contains("job 'c': bad schedule")
+    assert rejection("c=* * *").contains("five fields")
+}
+
+test "reboot and six-field schedules are refused with their own explanation" {
+    assert rejection("c=@reboot").contains("@reboot is not supported")
+    assert rejection("c=0 0 3 * * *").contains("seconds fields are not supported")
+    assert rejection("c=0\t0  3 * * *").contains("seconds fields are not supported")
+}
+
+test "every preset runs at the start of its period" {
+    let zone = time.TimeZone.utc()
+    let after = at("2026-05-13T12:34:00Z")?
+    let expected = [
+        ("@yearly", "2027-01-01T00:00:00Z"),
+        ("@annually", "2027-01-01T00:00:00Z"),
+        ("@monthly", "2026-06-01T00:00:00Z"),
+        ("@weekly", "2026-05-17T00:00:00Z"),
+        ("@daily", "2026-05-14T00:00:00Z"),
+        ("@midnight", "2026-05-14T00:00:00Z"),
+        ("@hourly", "2026-05-13T13:00:00Z"),
+    ]
+    for case in expected {
+        let rule = parse_cron_rule("job=${case.0}")?
+        assert next_run(rule, zone, after) == .Some(at(case.1)?)
+    }
+}
+
+test "UTC and an unset zone need no zone file" {
+    provide { std.sys.Fs.Empty } {
+        for name in ["", "UTC", "Etc/UTC"] {
+            assert load_zone(name)?.offset_at(0).offset_secs == 0
+        }
+    }
+}
+
+test "a named zone is read from the zoneinfo directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("${time.DEFAULT_ZONEINFO_DIR}/Europe")?
+        std.sys.Fs.write("${time.DEFAULT_ZONEINFO_DIR}/Europe/Paris", tzif("CET-1CEST,M3.5.0,M10.5.0/3"))?
+        assert load_zone("Europe/Paris")?.offset_at(at("2026-07-01T00:00:00Z")? / SECOND).offset_secs == 7200
+    }
+}
+
+test "a zone that cannot be loaded suggests adding zone files or using UTC" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(time.DEFAULT_ZONEINFO_DIR)?
+        std.sys.write_text("${time.DEFAULT_ZONEINFO_DIR}/Broken", "not a zone")?
+        for name in ["Mars/Olympus", "Broken"] {
+            let message = zone_rejection(name)
+            assert message.contains("'${name}'")
+            assert message.contains("tzdata") && message.contains("use UTC")
+        }
+        assert zone_rejection("../etc/passwd").contains("not a time zone name")
+    }
+}
+
+test "a time skipped by the spring change runs once, right after it, and daily runs stay daily" {
+    let start = at("2026-03-27T12:00:00Z")?
+    let t = timetable("job=30 2 * * *", paris()?, start)?
+    let seen = observed_runs(mut t, start, at("2026-03-31T12:00:00Z")?, 30 * SECOND)
+    assert seen == [
+        "2026-03-28T01:30:00Z",
+        "2026-03-29T01:00:00Z",
+        "2026-03-30T00:30:00Z",
+        "2026-03-31T00:30:00Z",
+    ]
+}
+
+test "a time repeated by the autumn change runs only the first time" {
+    let start = at("2026-10-23T12:00:00Z")?
+    let t = timetable("job=30 2 * * *", paris()?, start)?
+    let seen = observed_runs(mut t, start, at("2026-10-27T12:00:00Z")?, 30 * SECOND)
+    assert seen == [
+        "2026-10-24T00:30:00Z",
+        "2026-10-25T00:30:00Z",
+        "2026-10-26T01:30:00Z",
+        "2026-10-27T01:30:00Z",
+    ]
+}
+
+test "starting inside the repeated hour does not run the repeated time" {
+    let zone = paris()?
+    let rule = parse_cron_rule("job=30 2 * * *")?
+    assert next_run(rule, zone, at("2026-10-25T01:10:00Z")?) == .Some(at("2026-10-26T01:30:00Z")?)
+}
+
+test "several skipped times run as one right after the change" {
+    let start = at("2026-03-29T00:58:00Z")?
+    let t = timetable("job=0,15,30 2 * * *", paris()?, start)?
+    assert observed_runs(mut t, start, at("2026-03-29T02:00:00Z")?, SECOND) == ["2026-03-29T01:00:00Z"]
+}
+
+test "a run up to a minute late still happens" {
+    let t = timetable("job=0 3 * * *", time.TimeZone.utc(), at("2026-05-13T02:00:00Z")?)?
+    assert t.due(at("2026-05-13T03:01:00Z")?) == [7u64]
+}
+
+test "runs missed while the machine slept are not caught up" {
+    let t = timetable("job=0 3 * * *", time.TimeZone.utc(), at("2026-05-13T02:00:00Z")?)?
+    assert t.due(at("2026-05-13T03:01:00Z")? + 1).is_empty()
+    assert t.due(at("2026-05-20T09:00:00Z")?).is_empty()
+    assert t.due(at("2026-05-21T03:00:00Z")?) == [7u64]
+}
+
+test "a time matched while asleep and still recent runs once" {
+    let t = timetable("job=* * * * *", time.TimeZone.utc(), at("2026-05-13T02:00:00Z")?)?
+    assert t.due(at("2026-05-13T05:00:00Z")?) == [7u64]
+    assert t.due(at("2026-05-13T05:00:00Z")?).is_empty()
+}
+
+test "a schedule does not run for the instant at which it started" {
+    let start = at("2026-05-13T03:00:00Z")?
+    let t = timetable("job=0 3 * * *", time.TimeZone.utc(), start)?
+    assert t.due(start).is_empty()
+}
+
+test "a clock stepped backwards never runs the same instant twice" {
+    let t = timetable("job=*/15 * * * *", time.TimeZone.utc(), at("2026-05-13T02:59:00Z")?)?
+    assert t.due(at("2026-05-13T03:00:00Z")?) == [7u64]
+    assert t.due(at("2026-05-13T02:59:59Z")?).is_empty()
+    assert t.due(at("2026-05-13T03:00:01Z")?).is_empty()
+    assert t.due(at("2026-05-13T02:14:00Z")?).is_empty()
+    let seen = observed_runs(mut t, at("2026-05-13T02:14:30Z")?, at("2026-05-13T03:16:00Z")?, 30 * SECOND)
+    assert seen == [
+        "2026-05-13T02:15:00Z",
+        "2026-05-13T02:30:00Z",
+        "2026-05-13T02:45:00Z",
+        "2026-05-13T03:15:00Z",
+    ]
+}
+
+test "after a clock stepped backwards the schedule follows the new time" {
+    let t = timetable("job=0 3 * * *", time.TimeZone.utc(), at("2026-05-13T12:00:00Z")?)?
+    assert t.due(at("2026-05-13T02:59:00Z")?).is_empty()
+    assert t.wait_ns(at("2026-05-13T02:59:30Z")?) == .Some((30 * SECOND).to_u64())
+    assert t.due(at("2026-05-13T03:00:00Z")?) == [7u64]
+}
+
+test "a clock stepped forwards skips what it jumped over" {
+    let t = timetable("job=0 3 * * *", time.TimeZone.utc(), at("2026-05-13T02:59:00Z")?)?
+    assert t.due(at("2026-05-13T04:00:00Z")?).is_empty()
+    assert t.wait_ns(at("2026-05-13T04:00:00Z")?) == .Some(MINUTE.to_u64())
+}
+
+test "each due unit is reported once and only when its own time has come" {
+    let rules: Vec<ScheduledJob> = [
+        ScheduledJob { unit: 1, rule: parse_cron_rule("a=0 3 * * *")? },
+        ScheduledJob { unit: 2, rule: parse_cron_rule("b=0 4 * * *")? },
+        ScheduledJob { unit: 3, rule: parse_cron_rule("c=* * * * *")? },
+    ]
+    let t = Timetable.new(move rules, time.TimeZone.utc(), at("2026-05-13T02:59:00Z")?)
+    assert t.due(at("2026-05-13T03:00:00Z")?) == [1u64, 3u64]
+}
+
+test "the wait lasts until the next run, never more than a minute and never negative" {
+    let t = timetable("job=0 3 * * *", time.TimeZone.utc(), at("2026-05-13T01:00:00Z")?)?
+    assert t.wait_ns(at("2026-05-13T01:00:00Z")?) == .Some(MINUTE.to_u64())
+    assert t.due(at("2026-05-13T02:59:50Z")?).is_empty()
+    assert t.wait_ns(at("2026-05-13T02:59:50Z")?) == .Some((10 * SECOND).to_u64())
+    assert t.wait_ns(at("2026-05-13T03:00:05Z")?) == .Some(0u64)
+}
+
+test "with no rules there is nothing to wait for" {
+    let t = Timetable.new([], time.TimeZone.utc(), 0)
+    assert t.wait_ns(0) == .None
+    assert t.due(MINUTE).is_empty()
+}
+
+test "the next run of a job is its own, and a unit without a schedule has none" {
+    let table = Timetable.new(
+        [ScheduledJob { unit: 1, rule: parse_cron_rule("a=0 3 * * *")? }, ScheduledJob { unit: 2, rule: parse_cron_rule("b=0 4 * * *")? }],
+        time.TimeZone.utc(),
+        0,
+    )
+    assert table.next_for(2, 0) == .Some(4 * 3600 * 1_000_000_000)
+    assert table.next_for(0, 0) == .None
+}

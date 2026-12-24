@@ -1,0 +1,45 @@
+namespace undermind
+
+@derive(Eq, Show)
+pub struct ConfigError { pub message: str }
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str
+    pub command: str
+    pub line: u64
+}
+
+@derive(Eq, Show)
+pub struct EnvVar {
+    pub name: str
+    pub value: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role { Before, Required, CanDie, Job }
+
+@derive(Eq, Show)
+pub struct Unit {
+    pub name: str
+    pub instance: Option<u64> = .None
+    pub role: Role
+    pub command: str
+    pub port: Option<u16> = .None
+}
+
+pub fn Unit.label(u: Unit) -> str {
+    if u.instance is .Some(n) { "${u.name}.${n}" } else { u.name.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Exit {
+    Code { code: u8 },
+    Signal { number: u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stream { Stdout, Stderr }
+
+@derive(Copy, Eq, Show)
+pub enum Probe { Free, Taken, Denied }

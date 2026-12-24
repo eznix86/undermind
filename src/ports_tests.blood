@@ -1,0 +1,287 @@
+namespace undermind
+
+priv layer PortProbe.Taken(move ports: Vec<u16>): PortProbe {
+    fn probe(port: u16) -> Probe { if ports.contains(port) { .Taken } else { .Free } }
+}
+
+priv fn web_worker_mailer(web: u64) -> Plan fails { ConfigError } {
+    let entries: Vec<Entry> = [
+        Entry { name: "worker", command: "./worker", line: 1 },
+        Entry { name: "web", command: "./web", line: 2 },
+        Entry { name: "mailer", command: "./mailer", line: 3 },
+    ]
+    make_plan(entries, Options { scale: [("web", web)] }, [])?
+}
+
+priv fn procfile_plan(names: str, options: Options) -> Plan fails { ConfigError } {
+    let entries: Vec<Entry> = [Entry { name: name.clone(), command: "true", line: 1 } for name in names.split(" ")]
+    make_plan(entries, options, parse_cron_rules(options.cron)?)?
+}
+
+priv fn env_of(text: str) -> Vec<EnvVar> {
+    let env: Vec<EnvVar> = []
+    for pair in text.split(" ") {
+        let parts: Vec<str> = pair.split("=")
+        if parts.len() == 2 {
+            env.push(EnvVar { name: parts[0].clone(), value: parts[1].clone() })
+        }
+    }
+    env
+}
+
+priv fn assigned(move unassigned: Plan, env: str, taken: Vec<u16>) -> Vec<str> fails { ConfigError } {
+    let plan: Plan = move unassigned
+    provide { PortProbe.Taken(taken.clone()) } {
+        assign_ports(mut plan, env_of(env), false)?
+    }
+    [shown(u) for u in plan.units if u.port is .Some(_)]
+}
+
+priv fn shown(u: Unit) -> str {
+    let port: u16 = u.port ?? 0
+    "${u.label()}:$port"
+}
+
+priv fn refused(move plan: Plan, env: str, taken: Vec<u16>) -> str {
+    try {
+        let _ = assigned(move plan, env, taken)?
+        "accepted"
+    } catch {
+        ConfigError { message } => message.clone(),
+    }
+}
+
+test "with every port free, web comes first and the rest follow the Procfile" {
+    let ports: Vec<str> = assigned(web_worker_mailer(2)?, "", [])?
+    assert ports == ["worker.1:3002", "web.1:3000", "web.2:3001", "mailer.1:3003"]
+}
+
+test "a port in use is skipped" {
+    let ports: Vec<str> = assigned(web_worker_mailer(2)?, "", [3001])?
+    assert ports == ["worker.1:3003", "web.1:3000", "web.2:3002", "mailer.1:3004"]
+}
+
+priv fn web_and_worker() -> Plan fails { ConfigError } {
+    procfile_plan("web worker", Options { scale: [("web", 2)] })?
+}
+
+test "without pins the instances count up from 3000" {
+    assert assigned(web_and_worker()?, "", [])? == ["web.1:3000", "web.2:3001", "worker.1:3002"]
+}
+
+test "later instances count up from a pin and unpinned processes keep the usual start" {
+    let ports: Vec<str> = assigned(web_and_worker()?, "UNDERMIND_PORT_WEB=8000", [])?
+    assert ports == ["web.1:8000", "web.2:8001", "worker.1:3000"]
+}
+
+test "pins are reserved first and everyone else skips them" {
+    let env: str = "UNDERMIND_PORT_WEB=3000 UNDERMIND_PORT_WORKER=3001"
+    assert assigned(web_and_worker()?, env, [])? == ["web.1:3000", "web.2:3002", "worker.1:3001"]
+}
+
+test "a pin on a later instance leaves the first one at the usual start" {
+    let plan: Plan = procfile_plan("web worker", Options { scale: [("web", 3)] })?
+    let ports: Vec<str> = assigned(plan, "UNDERMIND_PORT_WEB_2=9000", [])?
+    assert ports == ["web.1:3000", "web.2:9000", "web.3:9001", "worker.1:3001"]
+}
+
+test "counting starts at the platform's PORT" {
+    assert assigned(web_and_worker()?, "PORT=8080", [])? == ["web.1:8080", "web.2:8081", "worker.1:8082"]
+}
+
+test "an empty PORT is no platform port" {
+    assert assigned(web_and_worker()?, "PORT=", [3000])? == ["web.1:3001", "web.2:3002", "worker.1:3003"]
+}
+
+test "a taken platform PORT stops startup" {
+    assert refused(web_and_worker()?, "PORT=8080", [8080]).contains("PORT 8080 is already in use")
+}
+
+test "a platform PORT pinned to another instance stops startup" {
+    let message: str = refused(web_and_worker()?, "PORT=8080 UNDERMIND_PORT_WORKER=8080", [])
+    assert message.contains("pinned to worker.1") && message.contains("web.1")
+}
+
+test "a pin on web wins over the platform PORT" {
+    let ports: Vec<str> = assigned(web_and_worker()?, "PORT=8080 UNDERMIND_PORT_WEB=5000", [8080])?
+    assert ports == ["web.1:5000", "web.2:5001", "worker.1:8081"]
+}
+
+test "a PORT that is not a port number is refused" {
+    for text in ["abc", "0", "65536"] {
+        assert refused(web_and_worker()?, "PORT=$text", []).contains("not a port number")
+    }
+}
+
+test "an empty pin counts as unset, even for a name that is not in the Procfile" {
+    let env: str = "UNDERMIND_PORT_WEB= UNDERMIND_PORT_WORKER= UNDERMIND_PORT_WBE="
+    assert assigned(web_and_worker()?, env, [])? == ["web.1:3000", "web.2:3001", "worker.1:3002"]
+}
+
+test "a pin that is not a port number names its instance" {
+    let message: str = refused(web_and_worker()?, "UNDERMIND_PORT_WEB_2=http", [])
+    assert message.contains("web.2") && message.contains("'http'")
+}
+
+test "a pinned port in use names its instance" {
+    let message: str = refused(web_and_worker()?, "UNDERMIND_PORT_WORKER=5000", [5000])
+    assert message.contains("worker.1") && message.contains("5000") && message.contains("in use")
+}
+
+test "a port pinned twice names both instances" {
+    let message: str = refused(web_and_worker()?, "UNDERMIND_PORT_WEB=5000 UNDERMIND_PORT_WORKER=5000", [])
+    assert message.contains("web.1") && message.contains("worker.1") && message.contains("twice")
+}
+
+test "a pin for a name that is not in the Procfile is refused" {
+    for variable in ["UNDERMIND_PORT_WBE", "UNDERMIND_PORT_WEB_1", "UNDERMIND_PORT_WEB_02", "UNDERMIND_PORT_WEB_X"] {
+        assert refused(web_and_worker()?, "$variable=5000", []).contains("matches no process")
+    }
+}
+
+test "a pin for an instance that is not running is ignored" {
+    let env: str = "UNDERMIND_PORT_WORKER_2=nonsense UNDERMIND_PORT_MAILER=1"
+    let plan: Plan = procfile_plan("web worker mailer", Options { except: ["mailer"] })?
+    assert assigned(plan, env, [])? == ["web.1:3000", "worker.1:3001"]
+}
+
+test "a pin on a job or on the before process is refused, even when it is skipped" {
+    let options: Options = Options { before: .Some("migrate"), cron: ["clean=@daily"], except: ["clean"] }
+    for variable in ["UNDERMIND_PORT_MIGRATE", "UNDERMIND_PORT_CLEAN", "UNDERMIND_PORT_CLEAN_2"] {
+        let plan: Plan = procfile_plan("web migrate clean", options)?
+        assert refused(plan, "$variable=5000", []).contains("take no port")
+    }
+}
+
+test "running past port 65535 is refused" {
+    assert refused(web_and_worker()?, "PORT=65534", []).contains("no free port up to 65535 is left for worker.1")
+}
+
+test "no-port assigns nothing and checks no pin" {
+    let plan: Plan = web_and_worker()?
+    provide { PortProbe.Taken([]) } {
+        assign_ports(mut plan, env_of("PORT=abc UNDERMIND_PORT_WBE=x"), true)?
+    }
+    assert plan.units.all { u => u.port is .None }
+}
+
+priv fn value_of(env: Vec<EnvVar>, name: str) -> str {
+    let found: Vec<str> = [var.value.clone() for var in env if var.name == name]
+    if found.len() == 1 { found[0].clone() } else { "${found.len()} values" }
+}
+
+priv fn prepared() -> Plan fails { ConfigError } {
+    let plan: Plan = procfile_plan("web worker clean", Options { scale: [("web", 2)], cron: ["clean=@daily"] })?
+    provide { PortProbe.Taken([]) } {
+        assign_ports(mut plan, env_of(""), false)?
+    }
+    plan
+}
+
+test "an instance gets its own port, its identity and every port variable" {
+    let inherited: str = "HOME=/root PORT=9 UNDERMIND_PORT_WEB=1 UNDERMIND_PORT_OTHER=7"
+    let env: Vec<EnvVar> = child_env(prepared()?, 1, env_of(inherited), false)
+    assert value_of(env, "HOME") == "/root"
+    assert value_of(env, "PORT") == "3001"
+    assert value_of(env, "UNDERMIND_PROCESS") == "web"
+    assert value_of(env, "UNDERMIND_INSTANCE") == "2"
+    assert value_of(env, "UNDERMIND_PORT_WEB") == "3000"
+    assert value_of(env, "UNDERMIND_PORT_WEB_2") == "3001"
+    assert value_of(env, "UNDERMIND_PORT_WORKER") == "3002"
+    assert value_of(env, "UNDERMIND_PORT_OTHER") == "7"
+}
+
+test "a job keeps the inherited PORT and never sees an inherited instance number" {
+    let env: Vec<EnvVar> = child_env(prepared()?, 3, env_of("PORT=9 UNDERMIND_INSTANCE=5"), false)
+    assert value_of(env, "PORT") == "9"
+    assert value_of(env, "UNDERMIND_PROCESS") == "clean"
+    assert value_of(env, "UNDERMIND_INSTANCE") == "0 values"
+    assert value_of(env, "UNDERMIND_PORT_WEB") == "3000"
+}
+
+test "with no-port, PORT and the port variables pass through unchanged" {
+    let env: Vec<EnvVar> = child_env(prepared()?, 0, env_of("PORT=9 UNDERMIND_PORT_WEB=1"), true)
+    assert value_of(env, "PORT") == "9"
+    assert value_of(env, "UNDERMIND_PORT_WEB") == "1"
+    assert value_of(env, "UNDERMIND_PORT_WORKER") == "0 values"
+    assert value_of(env, "UNDERMIND_INSTANCE") == "1"
+}
+
+priv fn draw_port(mut t: std.Tape) -> u16 {
+    t.uint_span(3000, 3009).to_u16()
+}
+
+priv fn holds(plan: Plan, taken: Vec<u16>, pins: Vec<(str, u16)>) -> bool {
+    let ports: Vec<u16> = []
+    for u in plan.units {
+        let .Some(port) = u.port else { return false }
+        if ports.contains(port) || taken.contains(port) {
+            return false
+        }
+        ports.push(port)
+        for pin in pins {
+            if pin.0 == u.label() && pin.1 != port {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "every accepted assignment has distinct free ports and respects its pins" {
+    verify.property(seed: 81, trials: 400) { mut t =>
+        let scale: Vec<(str, u64)> = [("web", t.pick(3) + 1), ("worker", t.pick(3))]
+        let taken: Vec<u16> = t.vec(4) { mut t => draw_port(mut t) }
+        let pins: Vec<(str, u16)> = []
+        let env: Vec<EnvVar> = []
+        for target in [("web.1", "WEB"), ("web.2", "WEB_2"), ("worker.1", "WORKER")] {
+            if t.pick(3) == 0 {
+                let port: u16 = draw_port(mut t)
+                pins.push((target.0.clone(), port))
+                env.push(EnvVar { name: "UNDERMIND_PORT_${target.1}", value: "$port" })
+            }
+        }
+        try {
+            let plan: Plan = procfile_plan("worker web", Options { scale })?
+            provide { PortProbe.Taken(taken.clone()) } {
+                assign_ports(mut plan, env, false)?
+            }
+            holds(plan, taken, pins)
+        } catch {
+            ConfigError { .. } => true,
+        }
+    }
+}
+
+priv layer PortProbe.Privileged: PortProbe {
+    fn probe(port: u16) -> Probe { if port < 1024 { .Denied } else { .Free } }
+}
+
+priv fn denial(env: str) -> str fails { ConfigError } {
+    let plan: Plan = web_and_worker()?
+    provide { PortProbe.Privileged } {
+        try {
+            assign_ports(mut plan, env_of(env), false)?
+            "accepted"
+        } catch {
+            ConfigError { message } => message.clone(),
+        }
+    }
+}
+
+test "a pinned or platform port we may not listen on says permission denied" {
+    assert denial("UNDERMIND_PORT_WEB=80")? == "UNDERMIND_PORT_WEB pins web.1 to port 80: permission denied"
+    assert denial("PORT=80")?.contains("PORT 80: permission denied")
+}
+
+test "automatic ports move past the ones we may not listen on" {
+    let plan: Plan = procfile_plan("web", Options {})?
+    provide { PortProbe.Privileged } {
+        assert next_free(1022, Set.new(), plan.units[0])? == 1024
+    }
+}
+
+test "a job and the before process get no port" {
+    let options: Options = Options { before: .Some("migrate"), cron: ["clean=@daily"] }
+    assert assigned(procfile_plan("web migrate clean", options)?, "", [])? == ["web.1:3000"]
+}

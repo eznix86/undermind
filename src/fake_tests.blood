@@ -1,0 +1,302 @@
+namespace undermind
+
+priv const FAKE_LISTENER: i32 = 999
+priv const NANOS: u64 = 1_000_000
+
+priv struct FakeFeed {
+    fd: i32
+    data: Vec<u8> = []
+    ended: bool = false
+}
+
+@derive(Copy)
+priv struct FakeExit {
+    pid: i32
+    exit: Exit
+    reaped: bool = false
+}
+
+priv struct FakeWrite {
+    fd: i32
+    text: str
+}
+
+priv struct FakeHost {
+    spawned: u64 = 0
+    feeds: Vec<FakeFeed> = []
+    exits: Vec<FakeExit> = []
+    writes: Vec<FakeWrite> = []
+    blocked: Vec<i32> = []
+    refusing: Vec<i32> = []
+    lingering: Vec<i32> = []
+    reopened: Vec<(i32, i32)> = []
+    gone: Vec<i32> = []
+    callers: Vec<i32> = []
+    connected: u64 = 0
+    calls: Vec<str> = []
+    env: Vec<EnvVar> = []
+    reply: str = ""
+    shell_missing: bool = false
+}
+
+/// What a test does to the faked operating system, and what it can see of it.
+service Fake {
+    /// A child, or an orphan no unit owns, has exited.
+    fn exit(pid: i32, how: Exit);
+    fn emit(fd: i32, text: str);
+    fn hang_up(fd: i32);
+    fn block(fd: i32);
+    fn unblock(fd: i32);
+    fn refuse(fd: i32);
+    fn outlive(pgid: i32);
+    fn empty_group(pgid: i32);
+    fn lose_reader(fd: i32);
+    fn reopen_as(fd: i32, own: i32);
+    fn call_in(request: str) -> i32;
+    fn answer_with(reply: str);
+    fn remove_shell();
+    /// Each write as it was asked for.
+    fn chunks(fd: i32) -> Vec<str>;
+    fn written(fd: i32) -> str;
+    fn calls() -> Vec<str>;
+    fn child_env() -> Vec<EnvVar>;
+}
+
+priv fn feed_at(w: FakeHost, fd: i32) -> Option<u64> {
+    for i in 0..w.feeds.len() {
+        if w.feeds[i].fd == fd { return .Some(i) }
+    }
+    .None
+}
+
+priv fn feed_of(mut w: FakeHost, fd: i32) -> u64 {
+    if feed_at(w, fd) is .Some(i) { return i }
+    w.feeds.push(FakeFeed { fd })
+    w.feeds.len() - 1
+}
+
+priv fn fake_ready(w: FakeHost, watch: Watch) -> bool {
+    if watch.write { return !w.blocked.contains(watch.fd) }
+    if watch.fd == FAKE_LISTENER { return !w.callers.is_empty() }
+    let .Some(i) = feed_at(w, watch.fd) else { return false }
+    !w.feeds[i].data.is_empty() || w.feeds[i].ended
+}
+
+/// The first child is pid 101 with pipes 1011 and 1012; time only passes while nothing is ready.
+layer Platform.Fake: Platform, Fake needs { std.sys.Clock.TestControl } {
+    let world: std.sync.Shared<std.sync.Mutex<FakeHost>> = std.sync.Shared.new_mutex<FakeHost>(FakeHost {})
+
+    fn spawn(program: str, argv: Vec<str>, env: Vec<EnvVar>) -> Child fails { std.os.Errno } {
+        let command: str = argv[argv.len() - 1].clone()
+        if command.contains("missing") { fail std.os.Errno { code: std.os.ENOENT } }
+        let pid: i32 = std.sync.Shared.with_mutex<FakeHost, i32>(world, |mut w: FakeHost| -> i32 {
+            w.spawned += 1
+            w.calls.push("spawn $command")
+            w.env = env.clone()
+            100 + w.spawned.to_i32()
+        })
+        Child { pid, stdout: pid * 10 + 1, stderr: pid * 10 + 2 }
+    }
+
+    fn next_exit() -> Option<(i32, Exit)> {
+        std.sync.Shared.with_mutex<FakeHost, Option<(i32, Exit)>>(world, |mut w: FakeHost| -> Option<(i32, Exit)> {
+            for seen in w.exits {
+                if !seen.reaped { return .Some((seen.pid, seen.exit)) }
+            }
+            .None
+        })
+    }
+
+    fn reap(pid: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| {
+            w.calls.push("reap $pid")
+            for seen in mut w.exits {
+                if seen.pid == pid { seen.reaped = true }
+            }
+        })
+    }
+
+    fn signal_group(pid: i32, signal: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.calls.push("signal $pid $signal") })
+    }
+
+    fn group_alive(pgid: i32) -> bool {
+        std.sync.Shared.with_mutex<FakeHost, bool>(world, |mut w: FakeHost| -> bool { w.lingering.contains(pgid) })
+    }
+
+    fn wait_ready(mut watches: Vec<Watch>, timeout_ms: u64) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| {
+            for watch in mut watches { watch.ready = fake_ready(w, watch) }
+        })
+        if !(watches.any { watch => watch.ready }) {
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: (timeout_ms * NANOS).to_i64() })
+        }
+    }
+
+    fn read(fd: i32, mut into: Vec<u8>) -> ReadResult {
+        let got: Vec<u8> = []
+        let ended: bool = std.sync.Shared.with_mutex<FakeHost, bool>(world, |mut w: FakeHost| -> bool {
+            let i = feed_of(mut w, fd)
+            got.append_move(std.mem.replace(mut w.feeds[i].data, []))
+            w.feeds[i].ended
+        })
+        let count = got.len()
+        into.append_move(move got)
+        if count > 0 { .Data { count } } else if ended { .Closed } else { .Empty }
+    }
+
+    fn write(fd: i32, bytes: [u8]) -> WriteResult {
+        std.sync.Shared.with_mutex<FakeHost, WriteResult>(world, |mut w: FakeHost| -> WriteResult {
+            if w.gone.contains(fd) { return .Closed }
+            if w.blocked.contains(fd) { return .Full }
+            if w.refusing.contains(fd) { return .Refused }
+            w.writes.push(FakeWrite { fd, text: std.text.from_utf8_lossy(bytes) })
+            .Wrote { count: bytes.len() }
+        })
+    }
+
+    fn log_fd(fd: i32) -> i32 {
+        std.sync.Shared.with_mutex<FakeHost, i32>(world, |mut w: FakeHost| -> i32 {
+            for pair in w.reopened {
+                if pair.0 == fd { return pair.1 }
+            }
+            fd
+        })
+    }
+
+    fn close(fd: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.calls.push("close $fd") })
+    }
+
+    fn probe_port(port: u16) -> Probe {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.calls.push("probe $port") })
+        .Free
+    }
+
+    fn has_shell() -> bool {
+        std.sync.Shared.with_mutex<FakeHost, bool>(world, |mut w: FakeHost| -> bool { !w.shell_missing })
+    }
+
+    fn listen(path: str) -> i32 fails { std.os.Errno } {
+        if path.contains("nobody") { fail std.os.Errno { code: std.os.ENOENT } }
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.calls.push("listen $path") })
+        FAKE_LISTENER
+    }
+
+    fn accept(listener: i32) -> Option<i32> {
+        std.sync.Shared.with_mutex<FakeHost, Option<i32>>(world, |mut w: FakeHost| -> Option<i32> {
+            if w.callers.is_empty() { return .None }
+            let first: i32 = w.callers[0]
+            w.callers = w.callers.view_of()[1..].to_vec()
+            .Some(first)
+        })
+    }
+
+    fn connect(path: str) -> i32 fails { std.os.Errno } {
+        if path.contains("nobody") { fail std.os.Errno { code: std.os.ENOENT } }
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| {
+            let i = feed_of(mut w, 3000)
+            w.feeds[i].data = std.bytes.of_str(w.reply)
+            w.feeds[i].ended = true
+        })
+        3000
+    }
+
+    fn unlink(path: str) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.calls.push("unlink $path") })
+    }
+
+    fn is_pid_one() -> bool { true }
+
+    fn exit(pid: i32, how: Exit) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.exits.push(FakeExit { pid, exit: how }) })
+    }
+
+    fn emit(fd: i32, text: str) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| {
+            let i = feed_of(mut w, fd)
+            w.feeds[i].data.append_move(std.bytes.of_str(text))
+        })
+    }
+
+    fn hang_up(fd: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| {
+            let i = feed_of(mut w, fd)
+            w.feeds[i].ended = true
+        })
+    }
+
+    fn block(fd: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.blocked.push(fd) })
+    }
+
+    fn unblock(fd: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| {
+            w.blocked.retain { b => b != fd }
+            w.refusing.retain { b => b != fd }
+        })
+    }
+
+    fn refuse(fd: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.refusing.push(fd) })
+    }
+
+    fn outlive(pgid: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.lingering.push(pgid) })
+    }
+
+    fn empty_group(pgid: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.lingering.retain { g => g != pgid } })
+    }
+
+    fn lose_reader(fd: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.gone.push(fd) })
+    }
+
+    fn reopen_as(fd: i32, own: i32) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.reopened.push((fd, own)) })
+    }
+
+    fn call_in(request: str) -> i32 {
+        std.sync.Shared.with_mutex<FakeHost, i32>(world, |mut w: FakeHost| -> i32 {
+            w.connected += 1
+            let fd: i32 = 2000 + w.connected.to_i32()
+            w.callers.push(fd)
+            let i = feed_of(mut w, fd)
+            w.feeds[i].data = std.bytes.of_str(request)
+            fd
+        })
+    }
+
+    fn answer_with(reply: str) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.reply = reply.clone() })
+    }
+
+    fn remove_shell() {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.shell_missing = true })
+    }
+
+    fn chunks(fd: i32) -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeHost, Vec<str>>(world, |mut w: FakeHost| -> Vec<str> {
+            [record.text.clone() for record in w.writes if record.fd == fd]
+        })
+    }
+
+    fn written(fd: i32) -> str {
+        std.sync.Shared.with_mutex<FakeHost, str>(world, |mut w: FakeHost| -> str {
+            let text = ""
+            for record in w.writes {
+                if record.fd == fd { text.push(record.text) }
+            }
+            text
+        })
+    }
+
+    fn calls() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeHost, Vec<str>>(world, |mut w: FakeHost| -> Vec<str> { w.calls.clone() })
+    }
+
+    fn child_env() -> Vec<EnvVar> {
+        std.sync.Shared.with_mutex<FakeHost, Vec<EnvVar>>(world, |mut w: FakeHost| -> Vec<EnvVar> { w.env.clone() })
+    }
+}

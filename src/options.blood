@@ -1,0 +1,242 @@
+namespace undermind
+
+@derive(Eq, Show)
+pub enum Request {
+    Start { options: Options },
+    Check { options: Options },
+    Status { socket: str },
+    Restart { socket: str, target: str },
+    Run { socket: str, job: str },
+}
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum ShellMode { Auto, Sh, None }
+
+@derive(Eq, Show)
+pub struct Options {
+    pub procfile: str = "Procfile"
+    pub only: Vec<str> = []
+    pub except: Vec<str> = []
+    pub scale: Vec<(str, u64)> = []
+    pub no_port: bool = false
+    pub before: Option<str> = .None
+    pub can_die: Vec<str> = []
+    pub cron: Vec<str> = []
+    pub no_cron: bool = false
+    pub cron_tz: Option<str> = .None
+    pub cron_timeout_secs: Option<u64> = .None
+    pub shell: ShellMode = .Auto
+    pub grace_secs: u64 = 8
+    pub log: LogFormat = .Text
+    pub socket: str = "/tmp/undermind.sock"
+}
+
+pub enum ParseStop {
+    Help { text: str },
+    Bad { error: ConfigError },
+}
+
+@derive(cli.Command)
+priv struct RunFlags {
+    @cli.Command(short: "f", value_name: "PATH", env: "UNDERMIND_PROCFILE", help: "File to run [default: Procfile]")
+    procfile: Option<str> = .None,
+    @cli.Command(value_name: "NAMES", env: "UNDERMIND_ONLY", help: "Run only these")
+    only: Vec<str>,
+    @cli.Command(value_name: "NAMES", env: "UNDERMIND_EXCEPT", help: "Skip these")
+    except: Vec<str>,
+    @cli.Command(value_name: "NAME=N", env: "UNDERMIND_SCALE", help: "Instances per process")
+    scale: Vec<str>,
+    @cli.Command(help: "Leave PORT exactly as inherited")
+    no_port: bool,
+    @cli.Command(value_name: "NAME", env: "UNDERMIND_BEFORE", help: "Run to completion first")
+    before: Option<str> = .None,
+    @cli.Command(value_name: "NAMES", env: "UNDERMIND_CAN_DIE", help: "Exiting does not stop the rest")
+    can_die: Vec<str>,
+    @cli.Command(value_name: "NAME=SCHEDULE", env: "UNDERMIND_CRON", help: "Run an entry on a schedule")
+    cron: Vec<str>,
+    @cli.Command(help: "Keep scheduled jobs from starting")
+    no_cron: bool,
+    @cli.Command(value_name: "ZONE", env: "UNDERMIND_CRON_TZ", help: "Time zone for schedules [default: TZ, else UTC]")
+    cron_tz: Option<str> = .None,
+    @cli.Command(value_name: "SECONDS", env: "UNDERMIND_CRON_TIMEOUT", help: "Kill a job that runs longer")
+    cron_timeout: Option<u64> = .None,
+    @cli.Command(value_name: "MODE", env: "UNDERMIND_SHELL", help: "auto, sh or none [default: auto]")
+    shell: Option<ShellMode> = .None,
+    @cli.Command(value_name: "SECONDS", env: "UNDERMIND_GRACE", help: "Wait between stop and kill [default: 8]")
+    grace: Option<u64> = .None,
+    @cli.Command(value_name: "FORMAT", env: "UNDERMIND_LOG", help: "text, json or raw [default: text]")
+    log: Option<str> = .None,
+    @cli.Command(value_name: "PATH", env: "UNDERMIND_SOCKET", help: "Control socket")
+    socket: Option<str> = .None,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "undermind", about: "Run a Procfile, with built-in cron")
+priv enum CommandLine {
+    @cli.Command(help: "Run the Procfile")
+    Start { flags: RunFlags },
+    @cli.Command(help: "Validate the Procfile, schedules and flags")
+    Check { flags: RunFlags },
+    @cli.Command(help: "List processes and jobs")
+    Status {
+        @cli.Command(value_name: "PATH", env: "UNDERMIND_SOCKET", help: "Control socket")
+        socket: Option<str> = .None,
+    },
+    @cli.Command(help: "Stop and start one process or instance")
+    Restart {
+        @cli.Command(positional: true)
+        name: str,
+        @cli.Command(value_name: "PATH", env: "UNDERMIND_SOCKET", help: "Control socket")
+        socket: Option<str> = .None,
+    },
+    @cli.Command(help: "Run one cron job now")
+    Run {
+        @cli.Command(positional: true)
+        job: str,
+        @cli.Command(value_name: "PATH", env: "UNDERMIND_SOCKET", help: "Control socket")
+        socket: Option<str> = .None,
+    },
+}
+
+pub fn parse_request(args: Vec<str>, env: Vec<EnvVar>) -> Request fails { ParseStop } {
+    let command: CommandLine = try { read_command(args, env)? } catch { u => fail stopped(u) }
+    try {
+        request(move command, env)?
+    } catch {
+        error => fail ParseStop.Bad { error },
+    }
+}
+
+priv fn read_command(args: Vec<str>, env: Vec<EnvVar>) -> CommandLine fails { cli.Usage } {
+    let matches: cli.Matches = cli.matches(cli.describe<CommandLine>("undermind"), args)?
+    let fallbacks: Vec<cli.EnvVal> = []
+    for arg in matches.spec.args {
+        if env_value(env, arg.opts.env) is .Some(value) && !value.is_empty() {
+            fallbacks.push(cli.EnvVal { name: arg.opts.env.clone(), value: value.clone() })
+        }
+    }
+    matches.env_vals = fallbacks
+    cli.Command.decode<CommandLine>(matches, cli.ROOT_CMD)?
+}
+
+priv fn stopped(u: cli.Usage) -> ParseStop {
+    if u.code == 0 {
+        return ParseStop.Help { text: u.message.clone() }
+    }
+    let message: str = u.message.trim()
+    let bare: str = if message.starts_with("error: ") { message[7..message.len()].clone() } else { message }
+    ParseStop.Bad { error: ConfigError { message: bare } }
+}
+
+priv fn request(move command: CommandLine, env: Vec<EnvVar>) -> Request fails { ConfigError } {
+    match move command {
+        .Start { flags } => .Start { options: options(move flags, env)? },
+        .Check { flags } => .Check { options: options(move flags, env)? },
+        .Status { socket } => .Status { socket: socket_path(move socket) },
+        .Restart { name, socket } => .Restart { socket: socket_path(move socket), target: name },
+        .Run { job, socket } => .Run { socket: socket_path(move socket), job },
+    }
+}
+
+priv fn socket_path(move socket: Option<str>) -> str {
+    socket.unwrap_or(Options {}.socket.clone())
+}
+
+priv fn options(move flags: RunFlags, env: Vec<EnvVar>) -> Options fails { ConfigError } {
+    let RunFlags {
+        procfile, only, except, scale, no_port, before, can_die, cron, no_cron,
+        cron_tz, cron_timeout, shell, grace, log, socket,
+    } = move flags
+    let defaults: Options = Options {}
+    Options {
+        procfile: procfile.unwrap_or(defaults.procfile.clone()),
+        only: comma_list(only),
+        except: comma_list(except),
+        scale: scales(comma_list(scale))?,
+        no_port: switch(no_port, env, "UNDERMIND_NO_PORT")?,
+        before,
+        can_die: comma_list(can_die),
+        cron,
+        no_cron: switch(no_cron, env, "UNDERMIND_NO_CRON")?,
+        cron_tz: time_zone(move cron_tz, env),
+        cron_timeout_secs: cron_timeout,
+        shell: shell.unwrap_or(defaults.shell),
+        grace_secs: grace.unwrap_or(defaults.grace_secs),
+        log: if log is .Some(name) { log_format(name)? } else { defaults.log },
+        socket: socket_path(move socket),
+    }
+}
+
+priv fn env_value(env: Vec<EnvVar>, name: str) -> Option<str> {
+    for var in env {
+        if var.name == name {
+            return .Some(var.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn switch(flag: bool, env: Vec<EnvVar>, variable: str) -> bool fails { ConfigError } {
+    if flag {
+        return true
+    }
+    let value: str = env_value(env, variable) ?? ""
+    if value == "1" || value == "true" {
+        true
+    } else if value == "0" || value == "false" || value.is_empty() {
+        false
+    } else {
+        fail ConfigError { message: "$variable is '$value': use 1, true, 0, false or leave it empty" }
+    }
+}
+
+priv fn comma_list(texts: Vec<str>) -> Vec<str> {
+    let items: Vec<str> = []
+    for text in texts {
+        for item in text.split(",") {
+            items.push(item.trim())
+        }
+    }
+    items
+}
+
+priv fn scales(items: Vec<str>) -> Vec<(str, u64)> fails { ConfigError } {
+    let scale: Vec<(str, u64)> = []
+    for item in items {
+        let entry: (str, u64) = scale_entry(item)?
+        if (scale.any { seen => seen.0 == entry.0 }) {
+            fail ConfigError { message: "--scale sets '${entry.0}' twice" }
+        }
+        scale.push(entry)
+    }
+    scale
+}
+
+priv fn scale_entry(item: str) -> (str, u64) fails { ConfigError } {
+    let malformed: str = "--scale takes NAME=NUMBER, not '$item'"
+    let equals: u64 = try { item.find("=")? } catch { NotFound => fail ConfigError { message: malformed } }
+    let count: u64 = try {
+        std.num.parse_u64(item[equals + 1..item.len()])?
+    } catch {
+        std.Malformed { .. } | std.Overflow => fail ConfigError { message: malformed },
+    }
+    (item[0..equals].clone(), count)
+}
+
+priv fn time_zone(move flag: Option<str>, env: Vec<EnvVar>) -> Option<str> {
+    if flag is .Some(_) {
+        return flag
+    }
+    let tz: str = env_value(env, "TZ") ?? ""
+    let zone: str = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz }
+    if zone.is_empty() { .None } else { .Some(zone) }
+}
+
+priv fn log_format(name: str) -> LogFormat fails { ConfigError } {
+    match name {
+        "text" => .Text,
+        "json" => .Json,
+        "raw" => .Raw,
+        _ => fail ConfigError { message: "--log is '$name': use text, json or raw" },
+    }
+}

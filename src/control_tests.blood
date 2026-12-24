@@ -1,0 +1,99 @@
+namespace undermind
+
+priv fn request_error(line: str) -> str {
+    try {
+        let _ = decode_request(line)?
+        "accepted"
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+priv fn reply_error(line: str) -> str {
+    try {
+        let _ = decode_reply(line)?
+        "accepted"
+    } catch {
+        ConfigError { message } => message,
+    }
+}
+
+priv fn sample_report() -> StatusReport {
+    StatusReport {
+        healthy: false,
+        processes: [
+            ProcessStatus { name: "web", instance: .Some(1), state: "running", pid: .Some(12), port: .Some(3000), required: true },
+            ProcessStatus { name: "migrate", instance: .None, state: "exited 0", pid: .None, port: .None, required: false },
+        ],
+        jobs: [JobStatus { name: "cleanup-old-orders", state: "waiting", pid: .None, next_run: .Some("2026-12-24T03:00:00Z") }],
+    }
+}
+
+test "a restart request is one JSON line in the documented shape" {
+    assert encode_request(.Restart { target: "worker.2" }) == "{\"v\":1,\"cmd\":\"restart\",\"target\":\"worker.2\"}\n"
+    assert encode_request(.Status) == "{\"v\":1,\"cmd\":\"status\"}\n"
+}
+
+test "every request survives the trip to the other end" {
+    let requests: Vec<ControlRequest> = [.Status, .Restart { target: "web" }, .Run { target: "a \"quoted\"\njob" }]
+    for request in requests {
+        let line = encode_request(request)
+        assert decode_request(line)? == request
+        assert line.find("\n")? == line.len() - 1
+    }
+}
+
+test "a request this version cannot serve is refused with the reason" {
+    assert request_error("{\"v\":2,\"cmd\":\"status\"}").contains("version 2")
+    assert request_error("{\"v\":1,\"cmd\":\"stop\"}").contains("unknown control command `stop`")
+    assert request_error("{\"v\":1,\"cmd\":\"restart\"}").contains("`restart` needs a target")
+    assert request_error("{\"v\":1,\"cmd\":\"run\",\"target\":\"\"}").contains("`run` needs a target")
+    assert request_error("{\"v\":1,\"cmd\":\"run\",\"target\":null}").contains("`run` needs a target")
+}
+
+test "a line that is not a request is refused" {
+    let lines: Vec<str> = ["", "status", "[1]", "{\"cmd\":\"status\"}", "{\"v\":1}", "{\"v\":1,\"cmd\":\"status\"} {}"]
+    for line in lines {
+        assert request_error(line).contains("not a valid JSON request")
+    }
+}
+
+test "accepted and refused replies use the documented shape" {
+    assert encode_reply(.Done) == "{\"v\":1,\"ok\":true}\n"
+    assert encode_reply(.Refused { error: "shutting down" }) == "{\"v\":1,\"ok\":false,\"error\":\"shutting down\"}\n"
+}
+
+test "every reply survives the trip back, a status report included" {
+    let replies: Vec<ControlReply> = [.Done, .Refused { error: "no such process" }, .Report { report: sample_report() }]
+    for reply in replies {
+        assert decode_reply(encode_reply(reply))? == reply
+    }
+}
+
+test "a reply from another version or a broken one is refused" {
+    assert reply_error("{\"v\":3,\"ok\":true}").contains("version 3")
+    assert reply_error("{\"v\":1").contains("not a valid JSON reply")
+}
+
+test "the inbox waits for a newline and hands over only the first line" {
+    assert inspect_inbox("") == .Partial
+    assert inspect_inbox("{\"v\":1") == .Partial
+    assert inspect_inbox("ab\ncd\n") == .Ready { length: 3 }
+}
+
+test "a request line may fill 4096 bytes with its newline but no more" {
+    let longest: str = "x".repeat(4095)
+    assert inspect_inbox("$longest\n") == .Ready { length: 4096 }
+    assert inspect_inbox(longest) == .Partial
+    assert inspect_inbox("${longest}x") == .TooLong
+    assert inspect_inbox("${longest}x\n") == .TooLong
+}
+
+test "status lines up processes and jobs in one table with a dash for what does not apply" {
+    assert render_status(sample_report()) == "NAME                STATE     PID  PORT  NEXT RUN\nweb.1               running   12   3000  -\nmigrate             exited 0  -    -     -\ncleanup-old-orders  waiting   -    -     2026-12-24T03:00:00Z\n"
+}
+
+test "status of nothing is just the header" {
+    let empty = StatusReport { healthy: true, processes: [], jobs: [] }
+    assert render_status(empty) == "NAME  STATE  PID  PORT  NEXT RUN\n"
+}

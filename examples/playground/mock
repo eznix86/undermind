@@ -1,0 +1,83 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use IO::Socket::INET;
+
+$| = 1;
+
+my %tools = (
+    web      => ['web',             'serve HTTP on $PORT and finish cleanly on TERM', \&web],
+    worker   => ['worker',          'log a fake task every second',                   \&worker],
+    migrate  => ['migrate',         'take a second, then succeed',                    sub { task('migrating', 1) }],
+    cleanup  => ['cleanup [SECS]',  'a job that takes SECS (default 1)',              sub { task('cleaning', shift // 1) }],
+    slow     => ['slow [SECS]',     'need SECS (default 3) to stop after TERM',       \&slow],
+    stubborn => ['stubborn',        'ignore TERM until killed',                       \&stubborn],
+    crash    => ['crash [CODE]',    'run for 2 seconds, then exit CODE (default 3)',  sub { sleep 2; exit(shift // 3) }],
+    spam     => ['spam [LINES]',    'print LINES (default 1000) lines at once',       sub { print "line $_\n" for 1 .. (shift // 1000) }],
+    vars     => ['vars',            'show the variables Undermind sets',              \&vars],
+);
+
+my ($name, @args) = @ARGV;
+my $tool = $tools{ $name // '' } or usage();
+$tool->[2]->(@args);
+
+sub usage {
+    print STDERR "usage: mock TOOL\n\n";
+    printf STDERR "  %-16s %s\n", @{ $tools{$_} }[0, 1] for sort keys %tools;
+    exit 2;
+}
+
+sub web {
+    my $port = $ENV{PORT} or die "PORT is not set\n";
+    my $server = IO::Socket::INET->new(LocalPort => $port, Listen => 16, ReuseAddr => 1)
+        or die "cannot listen on $port: $!\n";
+    my $stopping = 0;
+    local $SIG{TERM} = local $SIG{INT} = sub { $stopping = 1; close $server };
+    print "listening on http://localhost:$port\n";
+    until ($stopping) {
+        my $client = $server->accept or next;
+        my $request = <$client> // next;
+        my ($method, $path) = split ' ', $request;
+        my $body = "hello from $ENV{UNDERMIND_PROCESS}.$ENV{UNDERMIND_INSTANCE}\n";
+        print $client "HTTP/1.0 200 OK\r\nContent-Length: ", length $body, "\r\n\r\n$body";
+        print "$method $path 200\n";
+    }
+    print "web finished cleanly\n";
+}
+
+sub worker {
+    for (my $id = 1; ; $id++) {
+        print "task $id done\n";
+        print STDERR "task $id was slow\n" if $id % 5 == 0;
+        sleep 1;
+    }
+}
+
+sub task {
+    my ($what, $seconds) = @_;
+    print "$what\n";
+    sleep $seconds;
+    print "$what done\n";
+}
+
+sub slow {
+    my $seconds = shift // 3;
+    local $SIG{TERM} = sub {
+        print "stopping, $seconds seconds of work left\n";
+        sleep $seconds;
+        print "slow finished cleanly\n";
+        exit 0;
+    };
+    print "slow is up\n";
+    sleep 1 while 1;
+}
+
+sub stubborn {
+    local $SIG{TERM} = sub { print "TERM ignored\n" };
+    print "stubborn is up\n";
+    sleep 1 while 1;
+}
+
+sub vars {
+    print "$_=$ENV{$_}\n" for grep { /^(PORT|UNDERMIND_(PROCESS|INSTANCE|PORT_.*))$/ } sort keys %ENV;
+}

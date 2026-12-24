@@ -1,0 +1,97 @@
+namespace undermind
+
+priv fn outlet_source(stream: Stream) -> LogSource {
+    LogSource { process: "web", instance: .Some(1), stream, label: "web.1" }
+}
+
+priv fn print_line(mut c: Console, stream: Stream, line: str) needs { std.sys.Clock } {
+    c.print(outlet_source(stream), [std.bytes.of_str(line)])
+}
+
+test "a chunk ends with a line, so another writer of the same pipe cannot break it" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let console = Console.new(.Raw, [])
+        for _ in 0..1000 { print_line(mut console, .Stdout, "0123456789012") }
+        console.flush()
+        let chunks = Fake.chunks(1)
+        assert chunks.len() > 1
+        assert chunks.all { chunk => chunk.ends_with("\n") && chunk.len() <= WRITE_CHUNK }
+    }
+}
+
+test "while one outlet is halfway through a line the other waits" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let console = Console.new(.Raw, ["web.1"])
+        let long: str = "a".repeat(WRITE_CHUNK * 2)
+        print_line(mut console, .Stdout, long)
+        Fake.block(1)
+        let watches: Vec<Watch> = []
+        console.out.torn = true
+        console.say("later")
+        console.flush()
+        console.watch(mut watches)
+        assert Fake.written(2) == ""
+        assert [w.fd for w in watches] == [1]
+        Fake.unblock(1)
+        console.flush()
+        assert Fake.written(1) == "$long\n"
+        assert Fake.written(2) == "later\n"
+    }
+}
+
+test "a reader that has gone discards output and never holds a child back" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let console = Console.new(.Raw, ["web.1"])
+        Fake.lose_reader(1)
+        print_line(mut console, .Stdout, "x".repeat(400_000))
+        assert !console.has_room(.Stdout)
+        console.flush()
+        print_line(mut console, .Stdout, "more")
+        assert console.has_room(.Stdout) && console.is_drained()
+    }
+}
+
+test "a full reader keeps every line for later, in order" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let console = Console.new(.Raw, [])
+        Fake.block(1)
+        let expected = std.bytes.Bytes.new()
+        for i in 0..2000 {
+            print_line(mut console, .Stdout, "line $i")
+            expected.push_str("line $i\n")
+            if i % 7 == 0 { console.flush() }
+        }
+        assert !console.is_drained()
+        Fake.unblock(1)
+        while !console.is_drained() { console.flush() }
+        assert std.bytes.of_str(Fake.written(1)) == expected.into_vec()
+    }
+}
+
+test "log lines go to the descriptors the platform hands out for them" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        Fake.reopen_as(1, 11)
+        Fake.reopen_as(2, 12)
+        let console = Console.new(.Raw, [])
+        print_line(mut console, .Stdout, "out")
+        print_line(mut console, .Stderr, "err")
+        console.flush()
+        assert Fake.written(11) == "out\n"
+        assert Fake.written(12) == "err\n"
+    }
+}
+
+test "an outlet whose write was refused is not watched, and keeps its output" {
+    provide { std.sys.Clock.Test, Platform.Fake } {
+        let console = Console.new(.Raw, [])
+        Fake.refuse(1)
+        print_line(mut console, .Stdout, "kept")
+        console.flush()
+        let watches: Vec<Watch> = []
+        console.watch(mut watches)
+        assert watches.is_empty() && !console.is_drained()
+        Fake.unblock(1)
+        console.flush()
+        assert Fake.written(1) == "kept\n"
+    }
+}

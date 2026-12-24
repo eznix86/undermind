@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+RUN=um-example-$$
+
+fail() {
+  echo "FAIL $*" >&2
+  docker logs "$RUN-$example" >&2 || true
+  exit 1
+}
+
+cleanup() { docker rm -f "$RUN-shell" "$RUN-scratch" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+wait_for() {
+  local what=$1 end=$((SECONDS + 15))
+  shift
+  until "$@" >/dev/null 2>&1; do
+    ((SECONDS < end)) || fail "$example: waited 15s for $what"
+    sleep 0.2
+  done
+}
+
+healthy() { [[ $(docker inspect -f '{{.State.Health.Status}}' "$C") == healthy ]]; }
+in_box() { docker exec "$C" "$@"; }
+logged() { docker logs "$C" 2>&1 | grep -E "$1"; }
+
+start() {
+  example=$1 C=$RUN-$1
+  docker build -q -f "examples/$example/Dockerfile" -t "undermind-example-$example" . >/dev/null
+  docker run -d --name "$C" "undermind-example-$example" >/dev/null
+}
+
+stop_cleanly() {
+  docker stop "$C" >/dev/null
+  local status
+  status=$(docker inspect -f '{{.State.ExitCode}}' "$C")
+  [[ $status == 0 ]] || fail "$example: docker stop gave exit $status"
+  echo "ok   $example"
+}
+
+start shell
+wait_for "a healthy container" healthy
+wait_for "the web page" in_box busybox wget -qO- http://127.0.0.1:3000/
+in_box undermind run cleanup >/dev/null
+wait_for "the cron job" logged '^cleanup +\| cleaned'
+stop_cleanly
+
+start scratch
+wait_for "undermind status" in_box undermind status
+in_box undermind status | grep -E '^report .*\+0[12]:00$' >/dev/null || fail "$example: the next run is not in Paris time"
+in_box undermind run report >/dev/null
+wait_for "the cron job" logged '^report +\| .*UTC'
+stop_cleanly

@@ -1,0 +1,8 @@
+namespace undermind
+
+test "an instance is labelled with its number and a job with its name alone" {
+    let worker = Unit { name: "worker", instance: .Some(2), role: .Required, command: "./worker" }
+    let cleanup = Unit { name: "cleanup", role: .Job, command: "./cleanup" }
+    assert worker.label() == "worker.2"
+    assert cleanup.label() == "cleanup"
+}

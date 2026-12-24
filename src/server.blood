@@ -1,0 +1,143 @@
+namespace undermind
+
+priv const MAX_CLIENTS: u64 = 16
+priv const CLIENT_PATIENCE_MS: u64 = 2000
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Asking, Waiting, Answering, Done }
+
+priv struct Client {
+    fd: i32
+    ticket: u64
+    deadline_ms: u64
+    stage: Stage = .Asking
+    buffer: Vec<u8> = []
+    sent: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Asked {
+    pub ticket: u64
+    pub request: ControlRequest
+}
+
+pub struct Server {
+    priv listener: Option<i32>
+    priv clients: Vec<Client> = []
+    priv accepted: u64 = 0
+}
+
+pub fn Server.new(listener: Option<i32>) -> Server {
+    Server { listener }
+}
+
+pub fn Server.watch(s: Server, mut watches: Vec<Watch>) {
+    if s.listener is .Some(fd) && s.clients.len() < MAX_CLIENTS {
+        watches.push(Watch { fd, write: false, ready: false })
+    }
+    for client in s.clients {
+        match client.stage {
+            .Asking => watches.push(Watch { fd: client.fd, write: false, ready: false }),
+            .Answering => watches.push(Watch { fd: client.fd, write: true, ready: false }),
+            .Waiting | .Done => {},
+        }
+    }
+}
+
+pub fn Server.receive(mut s: Server, ready: Set<i32>, now_ms: u64) -> Vec<Asked> needs { Platform } {
+    let asked: Vec<Asked> = []
+    for client in mut s.clients {
+        if client.stage is .Asking && ready.contains(client.fd) { client.hear(mut asked, now_ms) }
+    }
+    s.admit(ready, now_ms)
+    s.sweep()
+    asked
+}
+
+pub fn Server.answer(mut s: Server, ticket: u64, reply: ControlReply, now_ms: u64) {
+    for client in mut s.clients {
+        if client.ticket == ticket && client.stage is .Waiting { client.reply(reply, now_ms) }
+    }
+}
+
+pub fn Server.flush(mut s: Server, now_ms: u64) needs { Platform } {
+    for client in mut s.clients {
+        if client.stage is .Answering { client.send() }
+        if client.stage is .Asking | .Answering && now_ms >= client.deadline_ms { client.stage = .Done }
+    }
+    s.sweep()
+}
+
+pub fn Server.is_answering(s: Server) -> bool {
+    s.clients.any { client => client.stage is .Answering }
+}
+
+pub fn Server.stop_listening(mut s: Server, path: str) needs { Platform } {
+    if s.listener is .Some(fd) {
+        Platform.unlink(path)
+        Platform.close(fd)
+    }
+    s.listener = .None
+    for client in mut s.clients {
+        if !(client.stage is .Answering) { client.stage = .Done }
+    }
+    s.sweep()
+}
+
+pub fn Server.close(mut s: Server) needs { Platform } {
+    for client in mut s.clients { client.stage = .Done }
+    s.sweep()
+}
+
+priv fn Server.admit(mut s: Server, ready: Set<i32>, now_ms: u64) needs { Platform } {
+    let .Some(listener) = s.listener else { return }
+    if !ready.contains(listener) { return }
+    while s.clients.len() < MAX_CLIENTS {
+        let .Some(fd) = Platform.accept(listener) else { break }
+        s.accepted += 1
+        s.clients.push(Client { fd, ticket: s.accepted, deadline_ms: now_ms + CLIENT_PATIENCE_MS })
+    }
+}
+
+priv fn Server.sweep(mut s: Server) needs { Platform } {
+    for client in s.clients {
+        if client.stage is .Done { Platform.close(client.fd) }
+    }
+    s.clients.retain { client => !(client.stage is .Done) }
+}
+
+priv fn Client.hear(mut c: Client, mut asked: Vec<Asked>, now_ms: u64) needs { Platform } {
+    let got = Platform.read(c.fd, mut c.buffer)
+    if got is .Empty { return }
+    match inspect_inbox(c.buffer.view_of()) {
+        .Ready { length } => {
+            try {
+                let request = decode_request(c.buffer.view_of()[..length])?
+                c.stage = .Waiting
+                asked.push(Asked { ticket: c.ticket, request })
+            } catch {
+                ConfigError { message } => c.reply(.Refused { error: message.clone() }, now_ms),
+            }
+        },
+        .TooLong => c.reply(.Refused { error: "the request is longer than 4 KiB" }, now_ms),
+        .Partial => if got is .Closed { c.stage = .Done },
+    }
+}
+
+priv fn Client.reply(mut c: Client, reply: ControlReply, now_ms: u64) {
+    c.buffer = std.bytes.of_str(encode_reply(reply))
+    c.sent = 0
+    c.stage = .Answering
+    c.deadline_ms = now_ms + CLIENT_PATIENCE_MS
+}
+
+priv fn Client.send(mut c: Client) needs { Platform } {
+    while c.sent < c.buffer.len() {
+        match Platform.write(c.fd, c.buffer.view_of()[c.sent..]) {
+            .Wrote { count } => c.sent += count,
+            .Full | .Refused => return,
+            .Closed => break,
+        }
+    }
+    c.stage = .Done
+}

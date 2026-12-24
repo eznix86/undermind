@@ -1,0 +1,128 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+DIST=$ROOT/dist
+PIN=$ROOT/docker/builder.Dockerfile
+BUILDER=undermind-builder
+ALL_TARGETS="linux-x86_64 linux-arm64 macos-arm64 macos-x86_64"
+
+die() { echo "build: $*" >&2; exit 1; }
+note() { echo "build: $*" >&2; }
+
+usage() {
+  echo "usage: scripts/build [target...]
+targets: $ALL_TARGETS" >&2
+  exit 2
+}
+
+check_blood() {
+  local pinned found
+  pinned=$(sed -n 's/^ARG BLOOD_VERSION=//p' "$PIN")
+  [[ -n $pinned ]] || die "no ARG BLOOD_VERSION= line in $PIN"
+  if ! command -v blood >/dev/null; then
+    [[ $targets != *macos* || $(uname -s) != Darwin ]] || die "blood $pinned is not on PATH"
+    return
+  fi
+  found=$(blood --version | awk 'NR == 1 { print $2 }')
+  [[ $found == "$pinned" ]] || die "blood $found is on PATH, but this project pins $pinned"
+}
+
+# The binary leaves on stdout, so the container never writes a root-owned file on the host.
+build_linux() {
+  local target=$1 arch=$2
+  docker run --rm -v "$ROOT:/w:ro" -e BLOOD_CPU=generic -e ARCH="$arch" "$BUILDER" sh -euc '
+    mkdir /tmp/w
+    cp -R /w/src /w/package.* /tmp/w
+    cd /tmp/w
+    blood pkg fetch >&2
+    blood --db /tmp/db build undermind.main --release --target "$ARCH-unknown-linux-musl" -o /tmp/undermind >&2
+    cat /tmp/undermind
+  ' >"$STAGE/undermind-$target"
+  publish "$target"
+}
+
+build_macos() {
+  local target=$1 arch=$2 cpu=$3
+  if ! (cd "$ROOT" && BLOOD_CPU=$cpu blood build undermind.main --release \
+    --target "$arch-apple-darwin" -o "$STAGE/undermind-$target") >"$STAGE/$target.log" 2>&1; then
+    tail -n 8 "$STAGE/$target.log" >&2
+    return 1
+  fi
+  publish "$target"
+}
+
+publish() {
+  chmod 755 "$STAGE/undermind-$1"
+  mv "$STAGE/undermind-$1" "$DIST/undermind-$1"
+}
+
+linux_targets() {
+  local pids="" pid target failed=0
+  docker build -q -t "$BUILDER" -f "$PIN" "$ROOT/docker" >/dev/null || die "cannot build the $BUILDER image"
+  for target in $targets; do
+    case $target in
+      linux-x86_64) build_linux "$target" x86_64 >"$STAGE/$target.log" 2>&1 & ;;
+      linux-arm64) build_linux "$target" aarch64 >"$STAGE/$target.log" 2>&1 & ;;
+      *) continue ;;
+    esac
+    pids="$pids $!:$target"
+  done
+  for pid in $pids; do
+    target=${pid#*:}
+    if ! wait "${pid%:*}"; then
+      cat "$STAGE/$target.log" >&2
+      note "$target failed"
+      failed=1
+    fi
+  done
+  ((!failed)) || exit 1
+}
+
+macos_targets() {
+  local target
+  for target in $targets; do
+    [[ $target == macos-* ]] || continue
+    if [[ $(uname -s) != Darwin ]]; then
+      skip "$target" "macOS binaries only build on a Mac"
+      continue
+    fi
+    (cd "$ROOT" && blood pkg fetch) || die "blood pkg fetch failed"
+    case $target in
+      macos-arm64) build_macos "$target" aarch64 "${BLOOD_CPU:-}" || die "$target failed" ;;
+      macos-x86_64) build_macos "$target" x86_64 generic || skip "$target" "it does not cross-compile here" ;;
+    esac
+  done
+}
+
+# Intel macOS is best effort, and a Linux host cannot build macOS at all: both only fail when asked for.
+skip() {
+  local target=$1 why=$2
+  ((!explicit)) || die "$target: $why"
+  note "skipping $target: $why"
+}
+
+checksums() {
+  local sum="shasum -a 256"
+  command -v shasum >/dev/null || sum=sha256sum
+  (cd "$DIST" && $sum undermind-* >SHA256SUMS)
+}
+
+explicit=$(($# > 0))
+targets=${*:-$ALL_TARGETS}
+for target in $targets; do
+  [[ " $ALL_TARGETS " == *" $target "* ]] || { note "unknown target: $target"; usage; }
+done
+check_blood
+
+mkdir -p "$DIST"
+STAGE=$(mktemp -d "$DIST/.stage.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+trap 'exit 130' INT TERM HUP
+for target in $targets; do rm -f "$DIST/undermind-$target"; done
+rm -f "$DIST/SHA256SUMS"
+
+[[ $targets != *linux* ]] || linux_targets
+macos_targets
+checksums
+note "wrote $DIST/SHA256SUMS"

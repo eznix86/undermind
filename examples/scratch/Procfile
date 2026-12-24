@@ -1,0 +1,2 @@
+web: httpd -f -p $PORT -h www
+report: date

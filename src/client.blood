@@ -1,0 +1,66 @@
+namespace undermind
+
+priv const STATUS_PATIENCE_MS: u64 = 5000
+
+pub fn ask(socket: str, request: ControlRequest, patience_ms: Option<u64>) -> Option<ControlReply> needs { Platform, std.sys.Clock } {
+    let fd: i32 = try { Platform.connect(socket)? } catch { std.os.Errno { .. } => return .None }
+    defer Platform.close(fd)
+    if !send_all(fd, std.bytes.of_str(encode_request(request))) { return .None }
+    let line: Vec<u8> = receive_line(fd, patience_ms)
+    try { .Some(decode_reply(line.view_of())?) } catch { ConfigError { .. } => .None }
+}
+
+priv fn send_all(fd: i32, bytes: Vec<u8>) -> bool needs { Platform } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        match Platform.write(fd, bytes.view_of()[sent..]) {
+            .Wrote { count } => sent += count,
+            .Full => wait_on(fd, true, PASS_MS),
+            .Refused | .Closed => return false,
+        }
+    }
+    true
+}
+
+priv fn wait_on(fd: i32, write: bool, timeout_ms: u64) needs { Platform } {
+    let watches: Vec<Watch> = [Watch { fd, write, ready: false }]
+    Platform.wait_ready(mut watches, timeout_ms)
+}
+
+priv fn receive_line(fd: i32, patience_ms: Option<u64>) -> Vec<u8> needs { Platform, std.sys.Clock } {
+    let until: Option<u64> = if patience_ms is .Some(ms) { .Some(now_ms() + ms) } else { .None }
+    let line: Vec<u8> = []
+    while !line.contains('\n') {
+        let left: u64 = if until is .Some(at) { at.saturating_sub(now_ms()) } else { PASS_MS }
+        if left == 0 { break }
+        let watches: Vec<Watch> = [Watch { fd, write: false, ready: false }]
+        Platform.wait_ready(mut watches, left)
+        if watches[0].ready && Platform.read(fd, mut line) is .Closed { break }
+    }
+    line
+}
+
+pub fn run_client(socket: str, request: ControlRequest) -> u8 needs { Platform, std.sys.Clock, std.sys.Stdio } {
+    let patience: Option<u64> = if request is .Status { .Some(STATUS_PATIENCE_MS) } else { .None }
+    match ask(socket, request, patience) {
+        .Some(.Done) => 0,
+        .Some(.Report { report }) => {
+            print_out(render_status(report))
+            if report.healthy { 0 } else { 1 }
+        },
+        .Some(.Refused { error }) => {
+            std.sys.Stdio.eprintln("undermind: $error")
+            1
+        },
+        .None => {
+            std.sys.Stdio.eprintln("undermind: cannot reach undermind at $socket")
+            1
+        },
+    }
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("undermind: cannot write to stdout"),
+    }
+}

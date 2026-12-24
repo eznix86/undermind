@@ -1,0 +1,133 @@
+namespace undermind
+
+priv const MAX_LINE: u64 = 65_536
+priv const NS_PER_MS: u32 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub enum LogFormat { Text, Json, Raw }
+
+pub struct LineSplitter { priv pending: std.bytes.Bytes }
+
+pub struct LogSource {
+    pub process: str
+    pub instance: Option<u64>
+    pub stream: Stream
+    pub label: str
+}
+
+pub fn LineSplitter.new() -> LineSplitter {
+    LineSplitter { pending: std.bytes.Bytes.new() }
+}
+
+pub fn LineSplitter.feed(mut s: LineSplitter, chunk: [u8], mut lines: Vec<Vec<u8>>) {
+    let start: u64 = 0
+    while start < chunk.len() {
+        let newline = std.bytes.find_byte(chunk, start, chunk.len(), '\n')
+        s.extend(chunk[start..newline], mut lines)
+        if newline < chunk.len() {
+            s.cut(mut lines)
+        }
+        start = newline + 1
+    }
+}
+
+pub fn LineSplitter.finish(mut s: LineSplitter, mut lines: Vec<Vec<u8>>) {
+    if !s.pending.is_empty() {
+        s.cut(mut lines)
+    }
+}
+
+priv fn LineSplitter.extend(mut s: LineSplitter, text: [u8], mut lines: Vec<Vec<u8>>) {
+    let taken: u64 = 0
+    while s.pending.len() + text.len() - taken > MAX_LINE {
+        let room = MAX_LINE - s.pending.len()
+        s.pending.push_bytes(text[taken..taken + room])
+        taken += room
+        let carried = s.pending.view_of()[character_start(s.pending.view_of(), text[taken])..].to_vec()
+        s.pending.truncate(MAX_LINE - carried.len())
+        s.cut(mut lines)
+        s.pending.push_bytes(carried.view_of())
+    }
+    s.pending.push_bytes(text[taken..])
+}
+
+priv fn LineSplitter.cut(mut s: LineSplitter, mut lines: Vec<Vec<u8>>) {
+    let line = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
+    lines.push(line.into_vec())
+}
+
+priv fn character_start(piece: [u8], next: u8) -> u64 {
+    if !is_continuation(next) { return piece.len() }
+    for back in 1u64..=3 {
+        let byte = piece[piece.len() - back]
+        if !is_continuation(byte) {
+            return if byte >= 0xc0 { piece.len() - back } else { piece.len() }
+        }
+    }
+    piece.len()
+}
+
+priv fn is_continuation(byte: u8) -> bool { byte & 0xc0 == 0x80 }
+
+pub fn write_line(format: LogFormat, source: LogSource, width: u64, wall_ns: i64, line: [u8], mut out: Vec<u8>) {
+    let record = std.bytes.Bytes.with_capacity(line.len() + 128)
+    match format {
+        .Text => {
+            push_padded(mut record, source.label, width)
+            record.push_str(" | ")
+            record.push_bytes(line)
+        },
+        .Json => push_json(mut record, source, wall_ns, line),
+        .Raw => record.push_bytes(line),
+    }
+    record.push_byte('\n')
+    out.append_move(record.into_vec())
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, label: str, width: u64) {
+    out.push_str(label)
+    for _ in label.len()..width {
+        out.push_byte(' ')
+    }
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, source: LogSource, wall_ns: i64, line: [u8]) {
+    out.push_str("{\"time\":\"")
+    push_time(mut out, wall_ns)
+    out.push_str("\",\"process\":")
+    push_string(mut out, source.process)
+    if source.instance is .Some(n) {
+        out.push_str(",\"instance\":")
+        out.push_u64(n)
+    }
+    out.push_str(",\"stream\":")
+    push_string(mut out, stream_name(source.stream))
+    out.push_str(",\"message\":")
+    push_string(mut out, std.text.from_utf8_lossy(line))
+    out.push_byte('}')
+}
+
+priv fn push_time(mut out: std.bytes.Bytes, wall_ns: i64) {
+    let moment = std.time.utc(std.time.Timestamp { ns: wall_ns })
+    out.push_str(std.time.format_civil(moment, "%FT%T."))
+    let millis = moment.time.nano / NS_PER_MS
+    if millis < 100 {
+        out.push_byte('0')
+    }
+    if millis < 10 {
+        out.push_byte('0')
+    }
+    out.push_u64(millis.to_u64())
+    out.push_byte('Z')
+}
+
+priv fn push_string(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+}
+
+priv fn stream_name(stream: Stream) -> str {
+    match stream {
+        .Stdout => "stdout",
+        .Stderr => "stderr",
+    }
+}

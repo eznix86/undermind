@@ -1,0 +1,160 @@
+namespace undermind
+
+@derive(Eq, Show)
+pub enum ControlRequest { Status, Restart { target: str }, Run { target: str } }
+
+@derive(Eq, Show, std.Json)
+pub struct ProcessStatus {
+    pub name: str
+    pub instance: Option<u64>
+    pub state: str
+    pub pid: Option<i32>
+    pub port: Option<u16>
+    pub required: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JobStatus {
+    pub name: str
+    pub state: str
+    pub pid: Option<i32>
+    pub next_run: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StatusReport {
+    pub healthy: bool
+    pub processes: Vec<ProcessStatus>
+    pub jobs: Vec<JobStatus>
+}
+
+@derive(Eq, Show)
+pub enum ControlReply { Done, Refused { error: str }, Report { report: StatusReport } }
+
+@derive(Copy, Eq, Show)
+pub enum Inbox { Partial, Ready { length: u64 }, TooLong }
+
+priv const PROTOCOL: u64 = 1
+priv const LINE_LIMIT: u64 = 4096
+
+@derive(std.Json)
+priv struct WireRequest {
+    v: u64
+    cmd: str
+    @std.Json(omit_empty: true) target: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireReply {
+    v: u64
+    ok: bool
+    @std.Json(omit_empty: true) error: Option<str>
+    @std.Json(omit_empty: true) report: Option<StatusReport>
+}
+
+pub fn encode_request(r: ControlRequest) -> str {
+    let wire = match r {
+        .Status => WireRequest { v: PROTOCOL, cmd: "status", target: .None },
+        .Restart { target } => WireRequest { v: PROTOCOL, cmd: "restart", target: .Some(target.clone()) },
+        .Run { target } => WireRequest { v: PROTOCOL, cmd: "run", target: .Some(target.clone()) },
+    }
+    json_line(wire)
+}
+
+pub fn decode_request(line: [u8]) -> ControlRequest fails { ConfigError } {
+    let wire: WireRequest = try { std.json.decode_bytes<WireRequest>(line)? } catch {
+        std.json.Bad { .. } => fail ConfigError { message: "control request is not a valid JSON request line" },
+    }
+    check_protocol(wire.v)?
+    match wire.cmd {
+        "status" => .Status,
+        "restart" => .Restart { target: require_target(wire)? },
+        "run" => .Run { target: require_target(wire)? },
+        _ => fail ConfigError { message: "unknown control command `${wire.cmd}`; use status, restart or run" },
+    }
+}
+
+pub fn encode_reply(r: ControlReply) -> str {
+    let wire = match r {
+        .Done => WireReply { v: PROTOCOL, ok: true, error: .None, report: .None },
+        .Refused { error } => WireReply { v: PROTOCOL, ok: false, error: .Some(error.clone()), report: .None },
+        .Report { report } => WireReply { v: PROTOCOL, ok: true, error: .None, report: .Some(report.clone()) },
+    }
+    json_line(wire)
+}
+
+pub fn decode_reply(line: [u8]) -> ControlReply fails { ConfigError } {
+    let wire: WireReply = try { std.json.decode_bytes<WireReply>(line)? } catch {
+        std.json.Bad { .. } => fail ConfigError { message: "control reply is not a valid JSON reply line" },
+    }
+    check_protocol(wire.v)?
+    if !wire.ok {
+        .Refused { error: wire.error.clone() ?? "no reason given" }
+    } else if wire.report is .Some(report) {
+        .Report { report: report.clone() }
+    } else {
+        .Done
+    }
+}
+
+pub fn inspect_inbox(buffer: [u8]) -> Inbox {
+    let scanned: u64 = if buffer.len() < LINE_LIMIT { buffer.len() } else { LINE_LIMIT }
+    for i in 0..scanned {
+        if buffer[i] == '\n' { return .Ready { length: i + 1 } }
+    }
+    if buffer.len() < LINE_LIMIT { .Partial } else { .TooLong }
+}
+
+pub fn render_status(report: StatusReport) -> str {
+    let rows: Vec<Vec<str>> = [["NAME", "STATE", "PID", "PORT", "NEXT RUN"]]
+    for p in report.processes {
+        let name = if p.instance is .Some(n) { "${p.name}.$n" } else { p.name.clone() }
+        rows.push([name, p.state.clone(), cell(p.pid), cell(p.port), "-"])
+    }
+    for job in report.jobs {
+        rows.push([job.name.clone(), job.state.clone(), cell(job.pid), "-", job.next_run.clone() ?? "-"])
+    }
+    align(rows)
+}
+
+priv fn json_line<T: std.Json>(message: T) -> str {
+    "${std.json.encode(message)}\n"
+}
+
+priv fn check_protocol(v: u64) fails { ConfigError } {
+    if v != PROTOCOL {
+        fail ConfigError { message: "control protocol version $v is not supported; use the same undermind version on both ends" }
+    }
+}
+
+priv fn require_target(wire: WireRequest) -> str fails { ConfigError } {
+    let target: str = wire.target.clone() ?? ""
+    if target.is_empty() {
+        fail ConfigError { message: "control command `${wire.cmd}` needs a target" }
+    }
+    target
+}
+
+priv fn cell<T: std.Show>(value: Option<T>) -> str {
+    if value is .Some(v) { "$v" } else { "-" }
+}
+
+priv fn align(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = [rows[0][column].len() for column in 0..rows[0].len()]
+    for row in rows {
+        for column in 0..row.len() {
+            widths[column] = std.num.max(widths[column], row[column].len())
+        }
+    }
+    let table = ""
+    for row in rows {
+        let text = ""
+        for column in 0..row.len() {
+            text.push(row[column])
+            text.push(" ".repeat(widths[column] - row[column].len() + 2))
+        }
+        table.push(text.trim())
+        table.push("\n")
+    }
+    table
+}

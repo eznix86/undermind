@@ -1,0 +1,47 @@
+namespace undermind
+
+pub fn parse_procfile(text: str) -> Vec<Entry> fails { ConfigError } {
+    let lines: Vec<str> = text.lines()
+    let entries: Vec<Entry> = []
+    let defined: Map<str, u64> = Map.new()
+    for index in 0..lines.len() {
+        if lines[index].trim().is_empty() || lines[index].starts_with("#") { continue }
+        let entry = parse_line(lines[index], index + 1)?
+        if defined.lookup(entry.name) is .Some(first) {
+            fail line_error(entry.line, "duplicate name \"${entry.name}\", first defined on line ${first}")
+        }
+        defined.insert(entry.name.clone(), entry.line)
+        entries.push(entry)
+    }
+    if entries.is_empty() {
+        fail line_error(1, "the file has no process; add a line such as \"web: ./server\"")
+    }
+    entries
+}
+
+priv fn parse_line(line: str, number: u64) -> Entry fails { ConfigError } {
+    let colon = try { line.find(":")? } catch {
+        NotFound { .. } => fail line_error(number, "expected \"name: command\""),
+    }
+    let name = line[0..colon].clone()
+    let command = line[colon + 1..line.len()].trim()
+    if !is_process_name(name) {
+        fail line_error(number, "bad name \"${name}\"; use only letters, digits, _ and -")
+    }
+    if command.is_empty() {
+        fail line_error(number, "\"${name}\" has no command")
+    }
+    Entry { name, command, line: number }
+}
+
+priv fn is_process_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn line_error(number: u64, problem: str) -> ConfigError {
+    ConfigError { message: "Procfile line ${number}: ${problem}" }
+}

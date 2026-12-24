@@ -1,0 +1,163 @@
+namespace undermind
+
+@derive(Eq, Show)
+pub struct Plan {
+    pub units: Vec<Unit>
+    pub jobs: Vec<ScheduledJob>
+    pub names: Vec<str>
+    pub portless: Vec<str>
+}
+
+priv struct Selection {
+    scheduled: Vec<CronRule>
+    before: Option<str>
+}
+
+pub fn make_plan(entries: Vec<Entry>, options: Options, move rules: Vec<CronRule>) -> Plan fails { ConfigError } {
+    let names: Vec<str> = [entry.name.clone() for entry in entries]
+    check_scheduled_once(rules)?
+    let selection: Selection = Selection { scheduled: rules, before: options.before.clone() }
+    check_names(names, selection, options)?
+    check_roles(selection, options)?
+    let units: Vec<Unit> = []
+    let jobs: Vec<ScheduledJob> = []
+    for entry in entries {
+        if selection.is_before(entry.name) {
+            units.push(unit(entry, .Before, .None))
+        }
+    }
+    for entry in entries {
+        if runs(entry.name, selection, options) && selection.rule_of(entry.name) is .None {
+            add_instances(mut units, entry, options)?
+        }
+    }
+    for entry in entries {
+        if runs(entry.name, selection, options) && selection.rule_of(entry.name) is .Some(rule) {
+            jobs.push(ScheduledJob { unit: units.len(), rule })
+            units.push(unit(entry, .Job, .None))
+        }
+    }
+    check_something_runs(units, options.no_cron)?
+    if !options.no_port {
+        check_port_variables(units)?
+    }
+    let portless: Vec<str> = [rule.name.clone() for rule in selection.scheduled]
+    if selection.before is .Some(before) {
+        portless.push(before.clone())
+    }
+    Plan { units, jobs, names, portless }
+}
+
+priv fn Selection.rule_of(s: Selection, name: str) -> Option<CronRule> {
+    for rule in s.scheduled {
+        if rule.name == name {
+            return .Some(rule.clone())
+        }
+    }
+    .None
+}
+
+priv fn Selection.is_before(s: Selection, name: str) -> bool {
+    if s.before is .Some(before) { before == name } else { false }
+}
+
+priv fn check_scheduled_once(rules: Vec<CronRule>) -> () fails { ConfigError } {
+    let seen: Set<str> = Set.new()
+    for rule in rules {
+        if !seen.insert(rule.name.clone()) {
+            fail ConfigError { message: "--cron schedules '${rule.name}' twice" }
+        }
+    }
+}
+
+priv fn check_names(names: Vec<str>, selection: Selection, options: Options) -> () fails { ConfigError } {
+    check_known("--only", options.only, names)?
+    check_known("--except", options.except, names)?
+    check_known("--scale", [item.0.clone() for item in options.scale], names)?
+    check_known("--can-die", options.can_die, names)?
+    check_known("--cron", [rule.name.clone() for rule in selection.scheduled], names)?
+    if selection.before is .Some(before) {
+        check_known("--before", [before.clone()], names)?
+    }
+}
+
+priv fn check_known(flag: str, used: Vec<str>, names: Vec<str>) -> () fails { ConfigError } {
+    for name in used {
+        if !names.contains(name) {
+            fail ConfigError { message: "$flag names '$name', which is not in the Procfile" }
+        }
+    }
+}
+
+priv fn check_roles(selection: Selection, options: Options) -> () fails { ConfigError } {
+    let scaled: Vec<str> = [item.0.clone() for item in options.scale]
+    if selection.before is .Some(before) {
+        if options.except.contains(before) {
+            fail ConfigError { message: "--except skips '$before', which --before must run" }
+        }
+        if scaled.contains(before) {
+            fail ConfigError { message: "--scale cannot apply to '$before', the --before process" }
+        }
+        if options.can_die.contains(before) {
+            fail ConfigError { message: "--can-die cannot apply to '$before', the --before process" }
+        }
+        if selection.rule_of(before) is .Some(_) {
+            fail ConfigError { message: "--before cannot run '$before', which --cron makes a job" }
+        }
+    }
+    let release_named: bool = options.only.contains("release")
+        || options.can_die.contains("release")
+        || scaled.contains("release")
+        || selection.rule_of("release") is .Some(_)
+    if release_named && !selection.is_before("release") {
+        fail ConfigError { message: "'release' is skipped unless it is the --before process" }
+    }
+    for rule in selection.scheduled {
+        if scaled.contains(rule.name) {
+            fail ConfigError { message: "--scale cannot apply to '${rule.name}', which --cron makes a job" }
+        }
+        if options.can_die.contains(rule.name) {
+            fail ConfigError { message: "--can-die cannot apply to '${rule.name}', which --cron makes a job" }
+        }
+    }
+}
+
+priv fn runs(name: str, selection: Selection, options: Options) -> bool {
+    name != "release"
+        && !selection.is_before(name)
+        && !options.except.contains(name)
+        && (options.only.is_empty() || options.only.contains(name))
+}
+
+priv fn unit(entry: Entry, role: Role, instance: Option<u64>) -> Unit {
+    Unit { name: entry.name.clone(), instance, role, command: entry.command.clone() }
+}
+
+priv fn add_instances(mut units: Vec<Unit>, entry: Entry, options: Options) -> () fails { ConfigError } {
+    let count: u64 = scale_of(entry.name, options.scale)
+    if count > 65535 {
+        fail ConfigError { message: "--scale ${entry.name}=$count is more instances than there are ports" }
+    }
+    let role: Role = if options.can_die.contains(entry.name) { .CanDie } else { .Required }
+    for number in 1..=count {
+        units.push(unit(entry, role, .Some(number)))
+    }
+}
+
+priv fn scale_of(name: str, scale: Vec<(str, u64)>) -> u64 {
+    for item in scale {
+        if item.0 == name {
+            return item.1
+        }
+    }
+    1
+}
+
+priv fn check_something_runs(units: Vec<Unit>, no_cron: bool) -> () fails { ConfigError } {
+    if units.is_empty() {
+        fail ConfigError { message: "nothing is left to run: check --only, --except and --scale" }
+    }
+    if no_cron && (units.all { u => u.role == .Job }) {
+        fail ConfigError { message: "--no-cron leaves nothing to run: every selected entry is a job" }
+    }
+}

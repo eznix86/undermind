@@ -1,0 +1,161 @@
+namespace undermind
+
+priv fn split(chunks: [str]) -> Vec<str> fails { std.Malformed } {
+    let splitter = LineSplitter.new()
+    let lines: Vec<Vec<u8>> = []
+    for chunk in chunks {
+        splitter.feed(std.bytes.of_str(chunk).view_of(), mut lines)
+    }
+    splitter.finish(mut lines)
+    let texts: Vec<str> = []
+    for line in lines {
+        texts.push(std.text.from_utf8_slice(line.view_of())?)
+    }
+    texts
+}
+
+priv fn split_chunks(chunks: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let splitter = LineSplitter.new()
+    let lines: Vec<Vec<u8>> = []
+    for chunk in chunks {
+        splitter.feed(chunk.view_of(), mut lines)
+    }
+    splitter.finish(mut lines)
+    lines
+}
+
+priv fn lengths(lines: [Vec<u8>]) -> Vec<u64> {
+    [line.len() for line in lines]
+}
+
+priv fn cut_at(bytes: [u8], cuts: [u64]) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for size in cuts {
+        let end = std.num.min(start + size, bytes.len())
+        chunks.push(bytes[start..end].to_vec())
+        start = end
+    }
+    chunks.push(bytes[start..].to_vec())
+    chunks
+}
+
+priv fn written(format: LogFormat, instance: Option<u64>, wall_ns: i64, line: [u8]) -> Vec<u8> {
+    let source = LogSource { process: "worker", instance, stream: .Stdout, label: "worker.2" }
+    let out: Vec<u8> = []
+    write_line(format, source, 11, wall_ns, line, mut out)
+    out
+}
+
+priv fn written_text(format: LogFormat, instance: Option<u64>, wall_ns: i64, line: str) -> str fails { std.Malformed } {
+    std.text.from_utf8(written(format, instance, wall_ns, std.bytes.of_str(line).view_of()))?
+}
+
+test "lines come out whole, without newlines, whatever the chunk boundaries" {
+    assert split(["one\ntw", "o\n", "three"])? == ["one", "two", "three"]
+}
+
+test "empty lines are kept and an empty stream has none" {
+    assert split(["\n\na\n"])? == ["", "", "a"]
+    assert split([""])?.is_empty()
+    assert split(["a\n"])? == ["a"]
+}
+
+test "an unfinished last line appears only when the stream is finished" {
+    let splitter = LineSplitter.new()
+    let lines: Vec<Vec<u8>> = []
+    splitter.feed(std.bytes.of_str("partial").view_of(), mut lines)
+    assert lines.is_empty()
+    splitter.finish(mut lines)
+    splitter.finish(mut lines)
+    assert lengths(lines.view_of()) == [7u64]
+}
+
+test "a line of exactly 64 KiB stays whole and adds no empty line" {
+    let full = Vec.filled(65_536, 0u8)
+    let ended = full.clone()
+    ended.push('\n')
+    assert lengths(split_chunks([ended]).view_of()) == [65_536u64]
+    assert lengths(split_chunks([full, [('\n')]]).view_of()) == [65_536u64]
+}
+
+test "a longer line is split into pieces of at most 64 KiB without losing bytes" {
+    let long = Vec.filled(150_000, 0u8)
+    long.push('\n')
+    let pieces = split_chunks(cut_at(long.view_of(), [10, 70_000]).view_of())
+    assert lengths(pieces.view_of()) == [65_536u64, 65_536, 18_928]
+}
+
+test "a split never cuts a UTF-8 character in half, however the chunks fall" {
+    for character in ["é", "€", "🩸"] {
+        for lead in 65_530u64..=65_536 {
+            let long = std.bytes.of_str("${"a".repeat(lead)}${character}${"b".repeat(9)}")
+            for cut in [0u64, lead, lead + 1, 65_536] {
+                let pieces = split_chunks(cut_at(long.view_of(), [cut]).view_of())
+                let joined: Vec<u8> = []
+                for piece in pieces {
+                    let _ = std.text.from_utf8_slice(piece.view_of())?
+                    joined.push_bytes(piece.view_of())
+                }
+                assert joined == long && pieces.len() == 2 && pieces[0].len() <= 65_536
+            }
+        }
+    }
+}
+
+test "bytes that are not UTF-8 are still split at exactly 64 KiB" {
+    assert lengths(split_chunks([Vec.filled(65_540, 0x80u8)]).view_of()) == [65_536u64, 4]
+}
+
+test "any bytes cut into any chunks give the same lines as one chunk" {
+    verify.property(seed: 41, trials: 300) { mut t =>
+        let count = t.pick(40)
+        let bytes: Vec<u8> = []
+        for _ in 0..count {
+            bytes.push(if t.pick(4) == 0 { '\n' } else { t.draw<u8>() })
+        }
+        let cuts: Vec<u64> = []
+        for _ in 0..t.pick(8) {
+            cuts.push(t.pick(12))
+        }
+        split_chunks(cut_at(bytes.view_of(), cuts.view_of()).view_of()) == split_chunks([bytes])
+    }
+}
+
+test "text mode pads the label to the given width" {
+    assert written_text(.Text, .Some(2), 0, "job 41 done")? == "worker.2    | job 41 done\n"
+}
+
+test "a label wider than the width is not cut" {
+    let source = LogSource { process: "sync-orders", instance: .None, stream: .Stderr, label: "sync-orders" }
+    let out: Vec<u8> = []
+    write_line(.Text, source, 3, 0, std.bytes.of_str("hi").view_of(), mut out)
+    assert std.text.from_utf8(out)? == "sync-orders | hi\n"
+}
+
+test "text and raw modes pass bytes through unchanged" {
+    let bytes: [u8; 3] = [0xff, 0, '\r']
+    assert written(.Raw, .None, 0, bytes) == [0xffu8, 0, '\r', '\n']
+    let text = written(.Text, .None, 0, bytes)
+    assert text[text.len() - 4..] == [0xffu8, 0, '\r', '\n']
+}
+
+test "json has the fields in order with a millisecond UTC time" {
+    let instant = std.time.parse_rfc3339("2026-12-23T18:29:00.007999Z")?.ns
+    assert written_text(.Json, .Some(2), instant, "job 41 done")? == "{\"time\":\"2026-12-23T18:29:00.007Z\",\"process\":\"worker\",\"instance\":2,\"stream\":\"stdout\",\"message\":\"job 41 done\"}\n"
+}
+
+test "json leaves out the instance when there is none" {
+    assert written_text(.Json, .None, 0, "")? == "{\"time\":\"1970-01-01T00:00:00.000Z\",\"process\":\"worker\",\"stream\":\"stdout\",\"message\":\"\"}\n"
+}
+
+test "json escapes quotes and control characters so a record stays on one line" {
+    let record = written_text(.Json, .None, 0, "say \"hi\"\\\t\r\n")?
+    assert record.contains("\"message\":\"say \\\"hi\\\"\\\\\\t\\r\\n\"}")
+}
+
+test "json replaces invalid UTF-8 with the replacement character" {
+    let bytes: [u8; 3] = ['a', 0xff, 'b']
+    let record = std.text.from_utf8(written(.Json, .None, 0, bytes))?
+    assert record.contains("\"message\":\"a\u{FFFD}b\"")
+}
