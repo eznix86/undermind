@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/eznix86/undermind)](https://github.com/eznix86/undermind/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-d3202a)](LICENSE)
 
-Run your Procfile and your cron jobs from one small binary, on your Mac and in a container.
+Run your Procfile and your cron jobs from one small binary, on Linux, on macOS and in containers.
 
 ## Install
 
@@ -14,7 +14,7 @@ Run your Procfile and your cron jobs from one small binary, on your Mac and in a
 curl -fsSL https://raw.githubusercontent.com/eznix86/undermind/main/install.sh | sh
 ```
 
-Works on Linux and Apple silicon Macs. To choose the directory, replace `sh` with `INSTALL_PATH="$HOME/bin" sh`.
+Works on Linux (x86-64 and arm64) and on Apple silicon Macs. To choose the directory, replace `sh` with `INSTALL_PATH="$HOME/bin" sh`.
 
 ## Use
 
