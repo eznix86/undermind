@@ -540,9 +540,17 @@ test "a socket somebody else has bound at our path is not removed" {
     }
 }
 
+priv fn low_ports_are_open() -> bool needs { std.sys.Fs } {
+    let first_open: str = try { std.sys.Fs.read_text("/proc/sys/net/ipv4/ip_unprivileged_port_start")? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "1024",
+    }
+    first_open.trim() == "0" || first_open.trim() == "1"
+}
+
 test "a port only root may listen on is reported as denied to anyone else" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, PosixCalls, Platform.Posix } {
-        let expected: Probe = if std.os.current_euid() == .Some(0) { .Free } else { .Denied }
+        let allowed = std.os.current_euid() == .Some(0) || low_ports_are_open()
+        let expected: Probe = if allowed { .Free } else { .Denied }
         assert Platform.probe_port(1) == expected
     }
 }
