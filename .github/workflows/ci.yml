@@ -32,7 +32,7 @@ jobs:
         run: docker build -t undermind-builder -f docker/builder.Dockerfile docker
       - name: Check, lint and test
         run: |
-          docker run --rm -v "$PWD:/w:ro" undermind-builder bash -euo pipefail -c '
+          docker run --rm --init -v "$PWD:/w:ro" undermind-builder bash -euo pipefail -c '
             mkdir /tmp/w
             cp -R /w/src /w/package.* /tmp/w
             cd /tmp/w
