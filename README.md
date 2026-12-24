@@ -18,15 +18,15 @@ Works on Linux (amd64 and arm64) and on Apple silicon Macs. To choose the direct
 
 ## Use
 
-Put a `Procfile` in your project:
+Put a `Procfile` in your project. This one is for a Laravel app:
 
 ```
-web: ./server -p $PORT
-worker: ./worker
-cleanup: ./cleanup
+web: frankenphp php-server --listen :$PORT --root public/
+worker: php artisan queue:work
+cleanup: php artisan queue:prune-failed
 ```
 
-Start it, with `cleanup` every day at 03:00:
+Start it, with `cleanup` every day at 03:00. Undermind sets `PORT`, from 3000 up:
 
 ```sh
 undermind start --cron "cleanup=0 3 * * *"
@@ -45,11 +45,11 @@ If a process exits, Undermind stops the others and exits too, so your container 
 ## Docker
 
 ```dockerfile
-FROM debian:trixie-slim
+FROM dunglas/frankenphp
 COPY --from=ghcr.io/eznix86/undermind:0.1.0 /undermind /usr/local/bin/undermind
 COPY . /app
 WORKDIR /app
-ENTRYPOINT ["undermind", "start"]
+ENTRYPOINT ["undermind", "start", "--cron", "cleanup=0 3 * * *"]
 ```
 
 The image has amd64 and arm64 versions. Each commit that passes the tests also gets one, tagged with the first 7 characters of its hash.
