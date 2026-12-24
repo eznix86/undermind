@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+IMAGE=undermind-image-test
+
+fail() { echo "FAIL $*" >&2; exit 1; }
+
+docker build -q -t "$IMAGE" . >/dev/null
+docker build -q -t "$IMAGE-user" - >/dev/null <<EOF
+FROM busybox:musl
+COPY --from=$IMAGE /undermind /usr/local/bin/undermind
+RUN echo 'web: echo served' >/Procfile
+ENTRYPOINT ["undermind", "start"]
+EOF
+
+help=$(docker run --rm "$IMAGE" --help)
+[[ $help == *"Usage: undermind"* ]] || fail "the image does not run undermind: $help"
+echo "ok   runs undermind"
+
+output=$(docker run --rm "$IMAGE-user" 2>&1) || true
+grep -Eq '^web.* \| served$' <<<"$output" || fail "another image cannot copy undermind: $output"
+echo "ok   gives undermind to another image"

@@ -46,14 +46,15 @@ If a process exits, Undermind stops the others and exits too, so your container 
 
 ```dockerfile
 FROM debian:trixie-slim
-ARG TARGETARCH
-ADD --chmod=755 https://github.com/eznix86/undermind/releases/download/v0.1.0/undermind-linux-${TARGETARCH} /usr/local/bin/undermind
+COPY --from=ghcr.io/eznix86/undermind:0.1.0 /undermind /usr/local/bin/undermind
 COPY . /app
 WORKDIR /app
 ENTRYPOINT ["undermind", "start"]
 ```
 
-Docker fills in `TARGETARCH`, so this works on amd64 and arm64. As PID 1, Undermind forwards signals and cleans up zombies, so you don't need tini or `--init`.
+The image has amd64 and arm64 versions. Each commit that passes the tests also gets one, tagged with the first 7 characters of its hash.
+
+As PID 1, Undermind forwards signals and cleans up zombies, so you don't need tini or `--init`.
 
 ## More
 

@@ -8,38 +8,14 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: linux-amd64
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-          - os: macos-15
-            target: macos-arm64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install the pinned Blood
-        if: runner.os == 'macOS'
-        run: |
-          version=$(sed -n 's/^ARG BLOOD_VERSION=//p' docker/builder.Dockerfile)
-          curl -fsSLo "$RUNNER_TEMP/blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
-          sh "$RUNNER_TEMP/blood.sh" --version "$version"
-          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
-      - run: scripts/build ${{ matrix.target }}
-        env:
-          BLOOD_CPU: generic
-      - uses: actions/upload-artifact@v7
-        with:
-          name: undermind-${{ matrix.target }}
-          path: dist/undermind-${{ matrix.target }}
-          if-no-files-found: error
+  test:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      packages: write
 
   publish:
-    needs: build
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

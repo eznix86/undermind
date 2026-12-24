@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -45,7 +46,13 @@ jobs:
       - run: scripts/build ${{ matrix.target }}
       - run: tests/acceptance/run linux
       - run: tests/examples
+      - run: tests/image
       - run: tests/install
+      - uses: actions/upload-artifact@v7
+        with:
+          name: undermind-${{ matrix.target }}
+          path: dist/undermind-${{ matrix.target }}
+          if-no-files-found: error
 
   macos:
     runs-on: macos-15
@@ -69,6 +76,47 @@ jobs:
           grep -qx "ok: 0 lint findings" "$RUNNER_TEMP/lint"
           blood test
       - run: scripts/build macos-arm64
+        env:
+          BLOOD_CPU: generic
       - run: tests/acceptance/run macos
       - run: tests/playground
       - run: tests/install
+      - uses: actions/upload-artifact@v7
+        with:
+          name: undermind-macos-arm64
+          path: dist/undermind-macos-arm64
+          if-no-files-found: error
+
+  image:
+    if: github.event_name == 'push'
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: undermind-linux-*
+          merge-multiple: true
+      - name: Publish the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod 755 dist/undermind-*
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tags=(--tag "$IMAGE:${GITHUB_REF_NAME#v}" --tag "$IMAGE:latest")
+          else
+            tags=(--tag "$IMAGE:${GITHUB_SHA::7}")
+          fi
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          docker buildx create --use
+          docker buildx build --push --platform linux/amd64,linux/arm64 "${tags[@]}" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label org.opencontainers.image.licenses=MIT .

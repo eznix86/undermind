@@ -9,7 +9,7 @@ scripts/build
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
-The unit tests run with Blood. The other suites need the built binaries. `tests/acceptance/run` and `tests/examples` also need Docker.
+The unit tests run with Blood. The other suites need the built binaries. `tests/acceptance/run`, `tests/examples` and `tests/image` also need Docker.
 
 ```sh
 blood pkg fetch
@@ -17,6 +17,7 @@ blood check && blood lint && blood test
 UNDERMIND_LINUX=dist/undermind-linux-arm64 UNDERMIND_MACOS=dist/undermind-macos-arm64 tests/acceptance/run
 tests/examples
 tests/playground
+tests/image
 tests/install
 ```
 
