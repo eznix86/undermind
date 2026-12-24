@@ -1,11 +1,3 @@
-FROM scratch AS binary-amd64
-COPY dist/undermind-linux-x86_64 /undermind
-
-FROM scratch AS binary-arm64
-COPY dist/undermind-linux-arm64 /undermind
-
-FROM binary-${TARGETARCH} AS binary
-
 FROM busybox:musl AS programs
 RUN mkdir -p /rootfs/bin /rootfs/app/www \
  && cp -a /tmp /rootfs \
@@ -19,7 +11,8 @@ FROM debian:trixie-slim AS zones
 FROM scratch
 COPY --from=programs /rootfs /
 COPY --from=zones /usr/share/zoneinfo /usr/share/zoneinfo
-COPY --from=binary /undermind /usr/local/bin/undermind
+ARG TARGETARCH
+COPY dist/undermind-linux-${TARGETARCH} /usr/local/bin/undermind
 ENV PATH=/usr/local/bin:/bin
 WORKDIR /app
 COPY examples/scratch/Procfile .

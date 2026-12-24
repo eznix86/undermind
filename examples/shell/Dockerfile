@@ -1,13 +1,6 @@
-FROM scratch AS binary-amd64
-COPY dist/undermind-linux-x86_64 /undermind
-
-FROM scratch AS binary-arm64
-COPY dist/undermind-linux-arm64 /undermind
-
-FROM binary-${TARGETARCH} AS binary
-
 FROM busybox:musl
-COPY --from=binary /undermind /usr/local/bin/undermind
+ARG TARGETARCH
+COPY dist/undermind-linux-${TARGETARCH} /usr/local/bin/undermind
 ENV PATH=/usr/local/bin:/bin
 WORKDIR /app
 COPY examples/shell/Procfile .

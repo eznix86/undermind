@@ -2,7 +2,7 @@
 
 ## Build and test
 
-`scripts/build` writes release binaries and `SHA256SUMS` into `dist/`. Name targets to build only some: `linux-x86_64`, `linux-arm64`, `macos-arm64`, `macos-x86_64`. Linux binaries are static and need Docker to build. macOS binaries need a Mac.
+`scripts/build` writes release binaries and `SHA256SUMS` into `dist/`. Name targets to build only some: `linux-amd64`, `linux-arm64`, `macos-arm64`, `macos-amd64`. Linux binaries are static and need Docker to build. macOS binaries need a Mac.
 
 ```sh
 scripts/build
@@ -20,7 +20,7 @@ tests/playground
 tests/install
 ```
 
-On an x86-64 Docker host, use `dist/undermind-linux-x86_64`.
+On an amd64 Docker host, use `dist/undermind-linux-amd64`.
 
 ## Example images
 

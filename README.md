@@ -14,7 +14,7 @@ Run your Procfile and your cron jobs from one small binary, on Linux, on macOS a
 curl -fsSL https://raw.githubusercontent.com/eznix86/undermind/main/install.sh | sh
 ```
 
-Works on Linux (x86-64 and arm64) and on Apple silicon Macs. To choose the directory, replace `sh` with `INSTALL_PATH="$HOME/bin" sh`.
+Works on Linux (amd64 and arm64) and on Apple silicon Macs. To choose the directory, replace `sh` with `INSTALL_PATH="$HOME/bin" sh`.
 
 ## Use
 
@@ -46,13 +46,14 @@ If a process exits, Undermind stops the others and exits too, so your container 
 
 ```dockerfile
 FROM debian:trixie-slim
-ADD --chmod=755 https://github.com/eznix86/undermind/releases/download/v0.1.0/undermind-linux-x86_64 /usr/local/bin/undermind
+ARG TARGETARCH
+ADD --chmod=755 https://github.com/eznix86/undermind/releases/download/v0.1.0/undermind-linux-${TARGETARCH} /usr/local/bin/undermind
 COPY . /app
 WORKDIR /app
 ENTRYPOINT ["undermind", "start"]
 ```
 
-On arm64, use `undermind-linux-arm64`. As PID 1, Undermind forwards signals and cleans up zombies, so you don't need tini or `--init`.
+Docker fills in `TARGETARCH`, so this works on amd64 and arm64. As PID 1, Undermind forwards signals and cleans up zombies, so you don't need tini or `--init`.
 
 ## More
 
