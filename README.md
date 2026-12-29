@@ -7,6 +7,7 @@
 [![CI](https://github.com/eznix86/undermind/actions/workflows/ci.yml/badge.svg)](https://github.com/eznix86/undermind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/eznix86/undermind)](https://github.com/eznix86/undermind/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-d3202a)](LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/eznix86/undermind.svg)](https://bloodpkg.org/pkg/eznix86/undermind/)
 
 Run your Procfile and your cron jobs from one small binary, on Linux, on macOS and in containers.
 
