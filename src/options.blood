@@ -147,6 +147,9 @@ priv fn options(move flags: RunFlags, env: Vec<EnvVar>) -> Options fails { Confi
         procfile, only, except, scale, no_port, before, can_die, cron, no_cron,
         cron_tz, cron_timeout, shell, grace, log, socket,
     } = move flags
+    if cron_timeout == .Some(0) {
+        fail ConfigError { message: "--cron-timeout is 0: use 1 or more seconds, or leave it out for no limit" }
+    }
     let defaults: Options = Options {}
     Options {
         procfile: procfile.unwrap_or(defaults.procfile.clone()),

@@ -123,7 +123,7 @@ pub layer Platform.Posix: Platform needs { std.os.Libc, std.sys.ProcSys, std.sys
     }
 
     fn connect(path: str) -> i32 fails { std.os.Errno } {
-        std.os.into_raw(std.os.unix_connect(path)?)
+        std.os.into_raw(std.os.unix_connect_nonblocking(path)?)
     }
 
     fn unlink(path: str) {

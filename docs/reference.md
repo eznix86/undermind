@@ -18,7 +18,7 @@
 | `--cron "NAME=SCHEDULE"` | Run an entry on a schedule. Repeat it for more jobs |
 | `--no-cron` | Do not start scheduled jobs |
 | `--cron-tz ZONE` | Time zone for schedules (default `TZ`, else UTC) |
-| `--cron-timeout SECONDS` | Stop a job that runs longer |
+| `--cron-timeout SECONDS` | Stop a job that runs longer (at least 1, default no limit) |
 | `--shell auto\|sh\|none` | How to run commands (default `auto`: `/bin/sh` if it exists) |
 | `--grace SECONDS` | Wait between stop and kill (default 8) |
 | `--log text\|json\|raw` | Log format (default `text`) |
