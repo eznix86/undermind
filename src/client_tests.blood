@@ -53,3 +53,32 @@ test "a connection closed without a reply counts as not reaching undermind" {
         assert stderr_of() == "undermind: cannot reach undermind at /s\n"
     }
 }
+
+test "a daemon that accepts but never replies is given up on, whatever was asked" {
+    for request in [ControlRequest.Status, ControlRequest.Run { target: "clean" }, ControlRequest.Restart { target: "web" }] {
+        provide { Offline } {
+            Fake.stay_silent(.Always)
+            assert run_client("/s", request) == 1
+            assert stderr_of() == "undermind: cannot reach undermind at /s\n"
+        }
+    }
+}
+
+test "a restart outlasts a long grace period while the daemon still answers status" {
+    provide { Offline } {
+        Fake.answer_with(encode_reply(.Done))
+        Fake.stay_silent(.FirstUntilDial { dial: 13 })
+        assert run_client("/s", .Restart { target: "web" }) == 0
+        assert now_ms() >= 60_000
+    }
+}
+
+test "a full connection queue is retried, then given up on" {
+    provide { Offline } {
+        Fake.answer_with(encode_reply(.Done))
+        Fake.fill_queue(3)
+        assert run_client("/s", .Run { target: "clean" }) == 0
+        Fake.fill_queue(1000)
+        assert run_client("/s", .Run { target: "clean" }) == 1
+    }
+}
