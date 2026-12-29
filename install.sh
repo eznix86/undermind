@@ -9,13 +9,13 @@ has() { command -v "$1" >/dev/null 2>&1; }
 target() {
   os=$(uname -s) cpu=$(uname -m)
   case $cpu in
-    amd64) cpu=x86_64 ;;
+    x86_64) cpu=amd64 ;;
     aarch64) cpu=arm64 ;;
   esac
   case $os-$cpu in
-    Linux-x86_64 | Linux-arm64) echo "linux-$cpu" ;;
+    Linux-amd64 | Linux-arm64) echo "linux-$cpu" ;;
     Darwin-arm64) echo macos-arm64 ;;
-    Darwin-x86_64)
+    Darwin-amd64)
       # Under Rosetta, uname reports the CPU of the translated shell.
       [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ] ||
         die "there is no binary for Intel Macs, build from source: $REPO"

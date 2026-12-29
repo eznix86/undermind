@@ -9,28 +9,28 @@ priv fn at(instant: str) -> i64 fails { std.Malformed } {
 
 /// A TZif v2 file with no listed transitions: the POSIX footer alone gives the rules.
 priv fn tzif(footer: str) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     push_tzif_block(mut w)
     push_tzif_block(mut w)
-    w.push_u8('\n')
+    w.push('\n')
     w.push_bytes(footer)
-    w.push_u8('\n')
-    w.into_vec()
+    w.push('\n')
+    w
 }
 
-priv fn push_tzif_block(mut w: std.bytes.Writer) {
+priv fn push_tzif_block(mut w: Vec<u8>) {
     w.push_bytes("TZif2")
     for _ in 0..15 {
-        w.push_u8(0u8)
+        w.push(0u8)
     }
     for count in [0u32, 0u32, 0u32, 0u32, 1u32, 4u32] {
         w.push_u32_be(count)
     }
     for _ in 0..6 {
-        w.push_u8(0u8)
+        w.push(0u8)
     }
     w.push_bytes("UTC")
-    w.push_u8(0u8)
+    w.push(0u8)
 }
 
 priv fn paris() -> time.TimeZone fails { time.TzError } {

@@ -1,6 +1,7 @@
 namespace undermind
 
 priv const FAKE_LISTENER: i32 = 999
+priv const FIRST_DIAL: i32 = 3000
 priv const NANOS: u64 = 1_000_000
 
 priv struct FakeFeed {
@@ -21,6 +22,9 @@ priv struct FakeWrite {
     text: str
 }
 
+@derive(Copy)
+pub enum Silence { Never, Always, FirstUntilDial { dial: u64 } }
+
 priv struct FakeHost {
     spawned: u64 = 0
     feeds: Vec<FakeFeed> = []
@@ -36,6 +40,9 @@ priv struct FakeHost {
     calls: Vec<str> = []
     env: Vec<EnvVar> = []
     reply: str = ""
+    dialed: u64 = 0
+    busy_dials: u64 = 0
+    silence: Silence = .Never
     shell_missing: bool = false
 }
 
@@ -54,6 +61,8 @@ service Fake {
     fn reopen_as(fd: i32, own: i32);
     fn call_in(request: str) -> i32;
     fn answer_with(reply: str);
+    fn stay_silent(silence: Silence);
+    fn fill_queue(dials: u64);
     fn remove_shell();
     /// Each write as it was asked for.
     fn chunks(fd: i32) -> Vec<str>;
@@ -73,6 +82,24 @@ priv fn feed_of(mut w: FakeHost, fd: i32) -> u64 {
     if feed_at(w, fd) is .Some(i) { return i }
     w.feeds.push(FakeFeed { fd })
     w.feeds.len() - 1
+}
+
+priv fn answer_dials(mut w: FakeHost) {
+    let latest: i32 = FIRST_DIAL + w.dialed.to_i32() - 1
+    match w.silence {
+        .Never => reply_on(mut w, latest),
+        .Always => {},
+        .FirstUntilDial { dial } => {
+            if w.dialed > 1 { reply_on(mut w, latest) }
+            if w.dialed == dial { reply_on(mut w, FIRST_DIAL) }
+        },
+    }
+}
+
+priv fn reply_on(mut w: FakeHost, fd: i32) {
+    let i = feed_of(mut w, fd)
+    w.feeds[i].data = std.bytes.of_str(w.reply)
+    w.feeds[i].ended = true
 }
 
 priv fn fake_ready(w: FakeHost, watch: Watch) -> bool {
@@ -194,12 +221,17 @@ layer Platform.Fake: Platform, Fake needs { std.sys.Clock.TestControl } {
 
     fn connect(path: str) -> i32 fails { std.os.Errno } {
         if path.contains("nobody") { fail std.os.Errno { code: std.os.ENOENT } }
-        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| {
-            let i = feed_of(mut w, 3000)
-            w.feeds[i].data = std.bytes.of_str(w.reply)
-            w.feeds[i].ended = true
+        let dialed: Option<i32> = std.sync.Shared.with_mutex<FakeHost, Option<i32>>(world, |mut w: FakeHost| -> Option<i32> {
+            if w.busy_dials > 0 {
+                w.busy_dials -= 1
+                return .None
+            }
+            w.dialed += 1
+            answer_dials(mut w)
+            .Some(FIRST_DIAL + w.dialed.to_i32() - 1)
         })
-        3000
+        let .Some(fd) = dialed else { fail std.os.Errno { code: std.os.EAGAIN } }
+        fd
     }
 
     fn unlink(path: str) {
@@ -270,6 +302,14 @@ layer Platform.Fake: Platform, Fake needs { std.sys.Clock.TestControl } {
 
     fn answer_with(reply: str) {
         std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.reply = reply.clone() })
+    }
+
+    fn stay_silent(silence: Silence) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.silence = silence })
+    }
+
+    fn fill_queue(dials: u64) {
+        std.sync.Shared.with_mutex<FakeHost, ()>(world, |mut w: FakeHost| { w.busy_dials = dials })
     }
 
     fn remove_shell() {

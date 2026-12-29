@@ -68,6 +68,10 @@ test "a flag wins over its variable" {
     assert options.no_port
 }
 
+test "an empty variable counts as unset" {
+    assert started("start", [("UNDERMIND_GRACE", ""), ("UNDERMIND_PROCFILE", ""), ("UNDERMIND_SHELL", "")])? == Options {}
+}
+
 test "any cron flag replaces the whole cron variable" {
     let args: Vec<str> = ["start", "--cron", "a=* * * * *", "--cron", "b=@hourly"]
     match parse_request(args, vars([("UNDERMIND_CRON", "c=@daily")]))? {
@@ -115,6 +119,11 @@ test "a wrong command line names what is at fault" {
     assert usage_error("start --log xml", []).contains("--log is 'xml'")
     assert usage_error("restart", []).contains("required")
     assert usage_error("", []).contains("subcommand")
+}
+
+test "a job time limit of 0 seconds is refused, as a flag and as a variable" {
+    assert usage_error("start --cron-timeout 0", []).contains("--cron-timeout is 0")
+    assert usage_error("check", [("UNDERMIND_CRON_TIMEOUT", "0")]).contains("--cron-timeout is 0")
 }
 
 test "a scale that is not NAME=NUMBER is refused" {

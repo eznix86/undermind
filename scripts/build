@@ -5,7 +5,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST=$ROOT/dist
 PIN=$ROOT/docker/builder.Dockerfile
 BUILDER=undermind-builder
-ALL_TARGETS="linux-x86_64 linux-arm64 macos-arm64 macos-x86_64"
+ALL_TARGETS="linux-amd64 linux-arm64 macos-arm64 macos-amd64"
 
 die() { echo "build: $*" >&2; exit 1; }
 note() { echo "build: $*" >&2; }
@@ -62,7 +62,7 @@ linux_targets() {
   docker build -q -t "$BUILDER" -f "$PIN" "$ROOT/docker" >/dev/null || die "cannot build the $BUILDER image"
   for target in $targets; do
     case $target in
-      linux-x86_64) build_linux "$target" x86_64 >"$STAGE/$target.log" 2>&1 & ;;
+      linux-amd64) build_linux "$target" x86_64 >"$STAGE/$target.log" 2>&1 & ;;
       linux-arm64) build_linux "$target" aarch64 >"$STAGE/$target.log" 2>&1 & ;;
       *) continue ;;
     esac
@@ -90,7 +90,7 @@ macos_targets() {
     (cd "$ROOT" && blood pkg fetch) || die "blood pkg fetch failed"
     case $target in
       macos-arm64) build_macos "$target" aarch64 "${BLOOD_CPU:-}" || die "$target failed" ;;
-      macos-x86_64) build_macos "$target" x86_64 generic || skip "$target" "it does not cross-compile here" ;;
+      macos-amd64) build_macos "$target" x86_64 generic || skip "$target" "it does not cross-compile here" ;;
     esac
   done
 }
