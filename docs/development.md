@@ -34,6 +34,6 @@ docker build -f examples/scratch/Dockerfile -t undermind-example-scratch .
 
 ## Blood version
 
-Undermind is built with Blood 0.0.20. The version is pinned in `docker/builder.Dockerfile`, and `scripts/build` refuses any other.
+Undermind is built with Blood 0.0.26. The version is pinned in `docker/builder.Dockerfile` and in `mise.toml`, and `scripts/build` refuses any other than the first. `mise install` installs it.
 
 Blood is early pre-alpha, with no backward compatibility before 1.0, and its ownership checker has known gaps. Keep Undermind out of critical production.

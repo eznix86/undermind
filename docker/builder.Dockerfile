@@ -1,6 +1,6 @@
 FROM debian:trixie-slim
 
-ARG BLOOD_VERSION=0.0.20
+ARG BLOOD_VERSION=0.0.26
 
 RUN dpkg --add-architecture amd64 \
  && dpkg --add-architecture arm64 \

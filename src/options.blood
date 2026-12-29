@@ -110,9 +110,9 @@ pub fn parse_request(args: Vec<str>, env: Vec<EnvVar>) -> Request fails { ParseS
 priv fn read_command(args: Vec<str>, env: Vec<EnvVar>) -> CommandLine fails { cli.Usage } {
     let matches: cli.Matches = cli.matches(cli.describe<CommandLine>("undermind"), args)?
     let fallbacks: Vec<cli.EnvVal> = []
-    for arg in matches.spec.args {
-        if env_value(env, arg.opts.env) is .Some(value) && !value.is_empty() {
-            fallbacks.push(cli.EnvVal { name: arg.opts.env.clone(), value: value.clone() })
+    for var in env {
+        if !var.value.is_empty() {
+            fallbacks.push(cli.EnvVal { name: var.name.clone(), value: var.value.clone() })
         }
     }
     matches.env_vals = fallbacks
