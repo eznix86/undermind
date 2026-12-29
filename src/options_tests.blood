@@ -121,6 +121,11 @@ test "a wrong command line names what is at fault" {
     assert usage_error("", []).contains("subcommand")
 }
 
+test "a job time limit of 0 seconds is refused, as a flag and as a variable" {
+    assert usage_error("start --cron-timeout 0", []).contains("--cron-timeout is 0")
+    assert usage_error("check", [("UNDERMIND_CRON_TIMEOUT", "0")]).contains("--cron-timeout is 0")
+}
+
 test "a scale that is not NAME=NUMBER is refused" {
     for item in ["web", "web=", "web=-1", "web=two"] {
         assert usage_error("start --scale $item", []).contains("NAME=NUMBER")

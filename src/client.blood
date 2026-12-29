@@ -1,48 +1,64 @@
 namespace undermind
 
-priv const STATUS_PATIENCE_MS: u64 = 5000
+priv const PATIENCE_MS: u64 = 5000
 
-pub fn ask(socket: str, request: ControlRequest, patience_ms: Option<u64>) -> Option<ControlReply> needs { Platform, std.sys.Clock } {
-    let fd: i32 = try { Platform.connect(socket)? } catch { std.os.Errno { .. } => return .None }
+pub fn ask(socket: str, request: ControlRequest) -> Option<ControlReply> needs { Platform, std.sys.Clock } {
+    let until: u64 = now_ms() + PATIENCE_MS
+    let .Some(fd) = dial(socket, until) else { return .None }
     defer Platform.close(fd)
-    if !send_all(fd, std.bytes.of_str(encode_request(request))) { return .None }
-    let line: Vec<u8> = receive_line(fd, patience_ms)
+    if !send_all(fd, std.bytes.of_str(encode_request(request)), until) { return .None }
+    let line: Vec<u8> = []
+    while !receive_line(fd, mut line, now_ms() + PATIENCE_MS) {
+        if !(request is .Restart { .. }) || !is_responsive(socket) { return .None }
+    }
     try { .Some(decode_reply(line.view_of())?) } catch { ConfigError { .. } => .None }
 }
 
-priv fn send_all(fd: i32, bytes: Vec<u8>) -> bool needs { Platform } {
+priv fn is_responsive(socket: str) -> bool needs { Platform, std.sys.Clock } {
+    ask(socket, .Status) is .Some(_)
+}
+
+priv fn dial(socket: str, until: u64) -> Option<i32> needs { Platform, std.sys.Clock } {
+    loop {
+        let refusal: i32 = try { return .Some(Platform.connect(socket)?) } catch { std.os.Errno { code } => code }
+        if refusal != std.os.EAGAIN || now_ms() >= until { return .None }
+        Platform.wait_ready(mut [], PASS_MS)
+        continue
+    }
+}
+
+priv fn send_all(fd: i32, bytes: Vec<u8>, until: u64) -> bool needs { Platform, std.sys.Clock } {
     let sent: u64 = 0
     while sent < bytes.len() {
         match Platform.write(fd, bytes.view_of()[sent..]) {
             .Wrote { count } => sent += count,
-            .Full => wait_on(fd, true, PASS_MS),
+            .Full => if !wait_on(fd, true, until) { return false },
             .Refused | .Closed => return false,
         }
     }
     true
 }
 
-priv fn wait_on(fd: i32, write: bool, timeout_ms: u64) needs { Platform } {
-    let watches: Vec<Watch> = [Watch { fd, write, ready: false }]
-    Platform.wait_ready(mut watches, timeout_ms)
+priv fn receive_line(fd: i32, mut line: Vec<u8>, until: u64) -> bool needs { Platform, std.sys.Clock } {
+    while !line.contains('\n') {
+        if !wait_on(fd, false, until) { return false }
+        if Platform.read(fd, mut line) is .Closed { break }
+    }
+    true
 }
 
-priv fn receive_line(fd: i32, patience_ms: Option<u64>) -> Vec<u8> needs { Platform, std.sys.Clock } {
-    let until: Option<u64> = if patience_ms is .Some(ms) { .Some(now_ms() + ms) } else { .None }
-    let line: Vec<u8> = []
-    while !line.contains('\n') {
-        let left: u64 = if until is .Some(at) { at.saturating_sub(now_ms()) } else { PASS_MS }
-        if left == 0 { break }
-        let watches: Vec<Watch> = [Watch { fd, write: false, ready: false }]
+priv fn wait_on(fd: i32, write: bool, until: u64) -> bool needs { Platform, std.sys.Clock } {
+    let watches: Vec<Watch> = [Watch { fd, write, ready: false }]
+    while !watches[0].ready {
+        let left: u64 = until.saturating_sub(now_ms())
+        if left == 0 { return false }
         Platform.wait_ready(mut watches, left)
-        if watches[0].ready && Platform.read(fd, mut line) is .Closed { break }
     }
-    line
+    true
 }
 
 pub fn run_client(socket: str, request: ControlRequest) -> u8 needs { Platform, std.sys.Clock, std.sys.Stdio } {
-    let patience: Option<u64> = if request is .Status { .Some(STATUS_PATIENCE_MS) } else { .None }
-    match ask(socket, request, patience) {
+    match ask(socket, request) {
         .Some(.Done) => 0,
         .Some(.Report { report }) => {
             print_out(render_status(report))

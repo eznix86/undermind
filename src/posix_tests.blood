@@ -369,6 +369,25 @@ test "a client and the listener exchange bytes over a socket only the owner can 
     }
 }
 
+test "connecting to a listener that accepts nobody fails instead of blocking" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, PosixCalls, Platform.Posix } {
+        let dir = socket_dir()?
+        defer dir.close()?
+        let path: str = "${dir.path()}/u.sock"
+        let listener = Platform.listen(path)?
+        let clients: Vec<i32> = []
+        let refused: bool = loop {
+            if clients.len() > 200 { break false }
+            try { clients.push(Platform.connect(path)?) } catch { std.os.Errno { .. } => break true }
+            continue
+        }
+        for client in clients { Platform.close(client) }
+        Platform.close(listener)
+        Platform.unlink(path)
+        assert refused
+    }
+}
+
 test "only our own user and root may talk to the control socket" {
     assert is_trusted_uid(501, .Some(501))
     assert is_trusted_uid(0, .Some(501))
