@@ -53,8 +53,16 @@ pub fn parse_cron_rules(texts: Vec<str>) -> Vec<CronRule> fails { ConfigError } 
     rules
 }
 
+priv fn expand_day_preset(expression: str) -> str {
+    match std.text.ascii_upper_str(expression) {
+        "@WEEKDAY" | "@WEEKDAYS" => "0 0 * * 1-5",
+        "@WEEKEND" | "@WEEKENDS" => "0 0 * * 0,6",
+        _ => expression.clone(),
+    }
+}
+
 priv fn parse_schedule(job: str, expression: str) -> schedule.CronSchedule fails { ConfigError } {
-    if expression == "@reboot" {
+    if std.text.ascii_upper_str(expression) == "@REBOOT" {
         fail ConfigError {
             message: "job '${job}': @reboot is not supported; use --before to run something at startup",
         }
@@ -65,7 +73,7 @@ priv fn parse_schedule(job: str, expression: str) -> schedule.CronSchedule fails
         }
     }
     try {
-        schedule.CronSchedule.parse(expression)?
+        schedule.CronSchedule.parse(expand_day_preset(expression))?
     } catch {
         schedule.CronError { kind, field, .. } => fail ConfigError {
             message: "job '${job}': bad ${field_name(field)} in '${expression}': ${reason(kind)}",
@@ -99,7 +107,7 @@ priv fn reason(kind: schedule.CronErrorKind) -> str {
         .Empty => "it is empty",
         .TooLong => "it is too long",
         .WrongFieldCount => "expected five fields (minute hour day month weekday) or a preset such as @daily",
-        .UnknownPreset => "unknown preset; use @yearly, @monthly, @weekly, @daily or @hourly",
+        .UnknownPreset => "unknown preset; use @yearly, @monthly, @weekly, @weekdays, @weekends, @daily or @hourly",
         .EmptyItem => "a list has an empty item",
         .InvalidSyntax => "invalid syntax",
         .OutOfRange => "value out of range",
