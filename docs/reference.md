@@ -26,6 +26,20 @@
 
 The flags from `-f` down to `--log` work with `start` and `check`. `--socket` also works with `status`, `restart` and `run`. Each flag has an environment variable, such as `UNDERMIND_NO_CRON=1`. A flag wins over its variable.
 
+## Schedules
+
+A schedule has five fields (minute, hour, day of month, month, day of week), such as `0 3 * * *`, or is one of these presets. Upper and lower case are the same.
+
+| Preset | Runs | Same as |
+|---|---|---|
+| `@hourly` | At the start of every hour | `0 * * * *` |
+| `@daily`, `@midnight` | Every day at 00:00 | `0 0 * * *` |
+| `@weekday`, `@weekdays` | Monday to Friday at 00:00 | `0 0 * * 1-5` |
+| `@weekend`, `@weekends` | Saturday and Sunday at 00:00 | `0 0 * * 0,6` |
+| `@weekly` | Sunday at 00:00 | `0 0 * * 0` |
+| `@monthly` | The first day of the month at 00:00 | `0 0 1 * *` |
+| `@yearly`, `@annually` | January 1 at 00:00 | `0 0 1 1 *` |
+
 ## Limits
 
 - A `scratch` image has only UTC unless you add the time zone files.
