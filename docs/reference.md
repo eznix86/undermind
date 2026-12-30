@@ -17,7 +17,7 @@
 | `--can-die a,b` | These can exit without stopping the rest |
 | `--cron "NAME=SCHEDULE"` | Run an entry on a schedule. Repeat it for more jobs |
 | `--no-cron` | Do not start scheduled jobs |
-| `--cron-tz ZONE` | Time zone for schedules (default `TZ`, else UTC) |
+| `--cron-tz ZONE` | Time zone for schedules, as a name or the full path of a zone file (default `TZ`, else UTC) |
 | `--cron-timeout SECONDS` | Stop a job that runs longer (at least 1, default no limit) |
 | `--shell auto\|sh\|none` | How to run commands (default `auto`: `/bin/sh` if it exists) |
 | `--grace SECONDS` | Wait between stop and kill (default 8) |
@@ -29,8 +29,8 @@ The flags from `-f` down to `--log` work with `start` and `check`. `--socket` al
 ## Limits
 
 - A `scratch` image has only UTC unless you add the time zone files.
-- When clocks go back, a schedule whose minute or hour starts with `*` also runs in the repeated hour. Other schedules run once.
-- HUP, USR1 and USR2 reach every process in a group. A `/bin/sh` that waits for a pipeline or a list of commands dies of them, which counts as the process exiting. Start such a process from one command, or use `exec` for the last one.
+- When clocks go back, a schedule whose minute or hour starts with `*`, or `@hourly`, also runs in the repeated hour. Other schedules run once.
+- HUP, USR1 and USR2 also reach the `/bin/sh` that runs a command. Some shells stay even for one command and die of these signals, which counts as the process exiting. Start the process with `exec`, and do not send these signals to a pipeline.
 - Replicas do not coordinate cron. Set `--no-cron` on all but one replica.
 - Jobs missed while Undermind was down or the machine slept are not run later.
 - Processes are not restarted automatically. Let Docker or Kubernetes restart the container.

@@ -83,7 +83,7 @@ priv fn field_count(expression: str) -> u64 {
 /// in the hour that the autumn change repeats. A schedule for set times runs them once.
 priv fn repeated_times(expression: str) -> schedule.FoldPolicy {
     let fields = schedule_fields(expression)
-    let follows_clock = expression == "@hourly"
+    let follows_clock = std.text.ascii_upper_str(expression) == "@HOURLY"
         || (fields.len() == 5 && (fields[0].starts_with("*") || fields[1].starts_with("*")))
     if follows_clock { .Both } else { .First }
 }

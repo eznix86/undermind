@@ -282,13 +282,12 @@ test "the next run of a job is its own, and a unit without a schedule has none" 
 }
 
 test "a schedule that follows the clock keeps running through the repeated hour" {
-    for rule in ["job=*/30 * * * *", "job=@hourly", "job=0 * * * *"] {
+    for rule in ["job=*/30 * * * *", "job=@hourly", "job=@HOURLY", "job=0 * * * *", "job=*/30 2 * * *"] {
         let start = at("2026-10-24T23:30:00Z")?
         let t = timetable(rule, paris()?, start)?
-        let seen = observed_runs(mut t, start, at("2026-10-25T02:00:00Z")?, 30 * SECOND)
+        let seen = observed_runs(mut t, start, at("2026-10-25T01:30:00Z")?, 30 * SECOND)
         assert seen.contains("2026-10-25T00:00:00Z")
         assert seen.contains("2026-10-25T01:00:00Z")
-        assert seen.contains("2026-10-25T02:00:00Z")
     }
 }
 
