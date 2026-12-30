@@ -122,6 +122,7 @@ test "a bad schedule names the job, the field and the reason" {
 
 test "reboot and six-field schedules are refused with their own explanation" {
     assert rejection("c=@reboot").contains("@reboot is not supported")
+    assert rejection("c=@Reboot").contains("use --before")
     assert rejection("c=0 0 3 * * *").contains("seconds fields are not supported")
     assert rejection("c=0\t0  3 * * *").contains("seconds fields are not supported")
 }

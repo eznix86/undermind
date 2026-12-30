@@ -62,7 +62,7 @@ priv fn expand_day_preset(expression: str) -> str {
 }
 
 priv fn parse_schedule(job: str, expression: str) -> schedule.CronSchedule fails { ConfigError } {
-    if expression == "@reboot" {
+    if std.text.ascii_upper_str(expression) == "@REBOOT" {
         fail ConfigError {
             message: "job '${job}': @reboot is not supported; use --before to run something at startup",
         }
