@@ -269,7 +269,6 @@ priv fn Engine.read_children(mut e: Engine, ready: Set<i32>) needs { Platform, s
     e.queue_behind(served)
 }
 
-/// The log takes only so much at a time, so the pipes just read wait behind those that got no turn.
 priv fn Engine.queue_behind(mut e: Engine, served: Set<i32>) {
     let at: u64 = 0
     for _ in 0..e.pipes.len() {

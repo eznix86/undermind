@@ -54,7 +54,6 @@ priv fn Word.expand(word: Word, env: Vec<EnvVar>) -> str {
     out
 }
 
-/// `web: exec ./server` is a common way to drop the shell, and there is none to drop here.
 priv fn Word.is_exec(word: Word) -> bool {
     if word.parts.len() != 1 { return false }
     match word.parts[0] {
