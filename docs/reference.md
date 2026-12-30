@@ -29,6 +29,8 @@ The flags from `-f` down to `--log` work with `start` and `check`. `--socket` al
 ## Limits
 
 - A `scratch` image has only UTC unless you add the time zone files.
+- When clocks go back, a schedule whose minute or hour starts with `*` also runs in the repeated hour. Other schedules run once.
+- HUP, USR1 and USR2 reach every process in a group. A `/bin/sh` that waits for a pipeline or a list of commands dies of them, which counts as the process exiting. Start such a process from one command, or use `exec` for the last one.
 - Replicas do not coordinate cron. Set `--no-cron` on all but one replica.
 - Jobs missed while Undermind was down or the machine slept are not run later.
 - Processes are not restarted automatically. Let Docker or Kubernetes restart the container.

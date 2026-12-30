@@ -172,3 +172,11 @@ test "any words, quoted either way, come back as the same arguments" {
         from_single == expected && from_double == expected
     }
 }
+
+test "a leading exec is dropped, since a direct launch needs no shell to replace" {
+    assert direct_launch("exec ./server --port 1", [])?.argv == ["./server", "--port", "1"]
+    let launch = direct_launch("A=1 exec ./server", [])?
+    assert launch.program == "./server"
+    assert direct_launch("./run exec", [])?.argv == ["./run", "exec"]
+    assert direct_launch("exec", [])?.argv == ["exec"]
+}

@@ -381,3 +381,18 @@ test "a refused log write is retried every 50 ms instead of at once" {
         std.sys.Signals.close(move watcher)?
     }
 }
+
+test "a child that fills the log does not silence the others" {
+    provide { Faked } {
+        let engine = pair(Options {})?
+        let watcher = watching()?
+        let flood: str = "${"x".repeat(999)}\n".repeat(300)
+        Fake.emit(WORKER_OUT, "quiet\n")
+        for _ in 0..5 {
+            Fake.emit(WEB_OUT, flood)
+            spin(mut engine, watcher, 1)
+        }
+        assert Fake.written(1).contains("worker.1 | quiet")
+        std.sys.Signals.close(move watcher)?
+    }
+}
