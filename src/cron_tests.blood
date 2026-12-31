@@ -331,3 +331,22 @@ test "the next run of a job is its own, and a unit without a schedule has none" 
     assert table.next_for(2, 0) == .Some(4 * 3600 * 1_000_000_000)
     assert table.next_for(0, 0) == .None
 }
+
+test "a schedule that follows the clock keeps running through the repeated hour" {
+    for rule in ["job=*/30 * * * *", "job=@hourly", "job=@HOURLY", "job=0 * * * *", "job=*/30 2 * * *"] {
+        let start = at("2026-10-24T23:30:00Z")?
+        let t = timetable(rule, paris()?, start)?
+        let seen = observed_runs(mut t, start, at("2026-10-25T01:30:00Z")?, 30 * SECOND)
+        assert seen.contains("2026-10-25T00:00:00Z")
+        assert seen.contains("2026-10-25T01:00:00Z")
+    }
+}
+
+test "a zone given as a file path is read from that file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write("/etc/localtime", tzif("CET-1CEST,M3.5.0,M10.5.0/3"))?
+        assert load_zone("/etc/localtime")?.offset_at(at("2026-07-01T00:00:00Z")? / SECOND).offset_secs == 7200
+        assert zone_rejection("/etc/nothing").contains("cannot load time zone '/etc/nothing'")
+    }
+}

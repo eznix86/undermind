@@ -248,8 +248,10 @@ priv fn Engine.targets(e: Engine, target: str) -> Vec<u64> {
 }
 
 priv fn Engine.read_children(mut e: Engine, ready: Set<i32>) needs { Platform, std.sys.Clock } {
+    let served: Set<i32> = Set.new()
     for pipe in mut e.pipes {
         if !ready.contains(pipe.fd) || !e.console.has_room(pipe.source.stream) { continue }
+        let _ = served.insert(pipe.fd)
         let bytes: Vec<u8> = []
         let lines: Vec<Vec<u8>> = []
         match Platform.read(pipe.fd, mut bytes) {
@@ -264,6 +266,19 @@ priv fn Engine.read_children(mut e: Engine, ready: Set<i32>) needs { Platform, s
         e.console.print(pipe.source, lines)
     }
     e.pipes.retain { pipe => pipe.open }
+    e.queue_behind(served)
+}
+
+priv fn Engine.queue_behind(mut e: Engine, served: Set<i32>) {
+    let at: u64 = 0
+    for _ in 0..e.pipes.len() {
+        if served.contains(e.pipes[at].fd) {
+            let pipe: Pipe = try { e.pipes.remove(at)? } catch { std.NotFound { .. } => return }
+            e.pipes.push(move pipe)
+        } else {
+            at += 1
+        }
+    }
 }
 
 priv fn Engine.write_out(mut e: Engine) needs { Platform, std.sys.Clock } {

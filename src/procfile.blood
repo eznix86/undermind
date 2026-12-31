@@ -1,7 +1,8 @@
 namespace undermind
 
 pub fn parse_procfile(text: str) -> Vec<Entry> fails { ConfigError } {
-    let lines: Vec<str> = text.lines()
+    let body: str = if text.starts_with("\u{FEFF}") { text[3..text.len()].clone() } else { text.clone() }
+    let lines: Vec<str> = body.lines()
     let entries: Vec<Entry> = []
     let defined: Map<str, u64> = Map.new()
     for index in 0..lines.len() {

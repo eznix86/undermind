@@ -8,6 +8,7 @@ priv const MAX_WAIT_NS: i64 = 60_000_000_000
 pub struct CronRule {
     pub name: str
     pub schedule: schedule.CronSchedule
+    pub repeated: schedule.FoldPolicy
 }
 
 @derive(Eq, Show)
@@ -37,8 +38,9 @@ pub fn parse_cron_rule(text: str) -> CronRule fails { ConfigError } {
     if name.is_empty() {
         fail ConfigError { message: "--cron '${text}' has no job name; write NAME=SCHEDULE" }
     }
-    let schedule = parse_schedule(name, text[equals + 1..].trim())?
-    CronRule { name, schedule }
+    let expression = text[equals + 1..].trim()
+    let schedule = parse_schedule(name, expression)?
+    CronRule { name, schedule, repeated: repeated_times(expression) }
 }
 
 pub fn parse_cron_rules(texts: Vec<str>) -> Vec<CronRule> fails { ConfigError } {
@@ -82,13 +84,24 @@ priv fn parse_schedule(job: str, expression: str) -> schedule.CronSchedule fails
 }
 
 priv fn field_count(expression: str) -> u64 {
-    let count: u64 = 0
+    schedule_fields(expression).len()
+}
+
+priv fn repeated_times(expression: str) -> schedule.FoldPolicy {
+    let fields = schedule_fields(expression)
+    let follows_clock = std.text.ascii_upper_str(expression) == "@HOURLY"
+        || (fields.len() == 5 && (fields[0].starts_with("*") || fields[1].starts_with("*")))
+    if follows_clock { .Both } else { .First }
+}
+
+priv fn schedule_fields(expression: str) -> Vec<str> {
+    let found: Vec<str> = []
     for word in expression.replace("\t", " ").split(" ") {
         if !word.is_empty() {
-            count += 1
+            found.push(word.clone())
         }
     }
-    count
+    found
 }
 
 priv fn field_name(field: schedule.CronField) -> str {
@@ -121,16 +134,17 @@ pub fn load_zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { Config
     if name == "" || name == "UTC" || name == "Etc/UTC" {
         return time.TimeZone.utc()
     }
-    if !time.is_valid_zone_name(name) {
+    let is_path = name.starts_with("/")
+    if !is_path && !time.is_valid_zone_name(name) {
         fail ConfigError { message: "'${name}' is not a time zone name; use one such as Europe/Paris, or UTC" }
     }
+    let path: str = if is_path { name.clone() } else { "${time.DEFAULT_ZONEINFO_DIR}/${name}" }
     try {
-        let path = "${time.DEFAULT_ZONEINFO_DIR}/${name}"
         let bytes = std.sys.Fs.read_regular_bounded(path, time.MAX_TZIF_BYTES)?
         time.TimeZone.parse(bytes.view_of())?
     } catch {
         std.sys.IoError { .. } | time.TzError { .. } => fail ConfigError {
-            message: "cannot load time zone '${name}' from ${time.DEFAULT_ZONEINFO_DIR}; add the zone files (the tzdata package) or use UTC",
+            message: "cannot load time zone '${name}' from ${path}; add the zone files (the tzdata package) or use UTC",
         },
     }
 }
@@ -140,7 +154,7 @@ pub fn next_run(rule: CronRule, zone: time.TimeZone, after_ns: i64) -> Option<i6
         after_ns,
         { at_ns => zone.offset_at(std.i64.div_floor(at_ns, NS_PER_SEC)).offset_secs },
         .ShiftForward,
-        .First,
+        rule.repeated,
     )
 }
 

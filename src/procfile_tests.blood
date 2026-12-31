@@ -57,3 +57,8 @@ test "a file with no entry is an error" {
     assert procfile_error("") == empty
     assert procfile_error("\n# only a comment\r\n   \n") == empty
 }
+
+test "a byte order mark at the start of the file is ignored" {
+    let entries = parse_procfile("\u{FEFF}web: a\n")?
+    assert entries == [Entry { name: "web", command: "a", line: 1 }]
+}

@@ -54,6 +54,14 @@ priv fn Word.expand(word: Word, env: Vec<EnvVar>) -> str {
     out
 }
 
+priv fn Word.is_exec(word: Word) -> bool {
+    if word.parts.len() != 1 { return false }
+    match word.parts[0] {
+        .Text(text) => text == "exec",
+        .Var(_) | .QuotedVar(_) => false,
+    }
+}
+
 priv fn Word.vanishes_when_empty(word: Word) -> bool {
     for part in word.parts {
         if !(part is .Var(_)) { return false }
@@ -93,6 +101,9 @@ priv fn parse_command(source: str) -> Command fails { ConfigError } {
         }
     }
     if words.is_empty() { fail no_program() }
+    if words.len() > 1 && words[0].is_exec() {
+        let _: Word = try { words.remove(0)? } catch { std.NotFound { .. } => fail no_program() }
+    }
     Command { assignments, words }
 }
 
