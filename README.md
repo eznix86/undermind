@@ -54,7 +54,7 @@ If a process exits, Undermind stops the others and exits too, so your container 
 
 ```dockerfile
 FROM dunglas/frankenphp
-COPY --from=ghcr.io/eznix86/undermind:0.1.0 /undermind /usr/local/bin/undermind
+COPY --from=ghcr.io/eznix86/undermind:0.1.1 /undermind /usr/local/bin/undermind
 COPY . /app
 WORKDIR /app
 ENTRYPOINT ["undermind", "start", "--cron", "cleanup=0 3 * * *"]
