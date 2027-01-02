@@ -55,7 +55,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     env:
       UNDERMIND_MACOS: dist/undermind-macos-arm64
